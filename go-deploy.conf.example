@@ -1,6 +1,13 @@
+# /etc/go-deploy/go-deploy.conf (owner root, mode 0600: go-deploy makes it 0600 itself).
+#
+# Legacy mode (the Moduline dashboard): this file without an [apt] section.
+# Fleet mode (a GOcontroll Suite project): go-upload-server writes this file, with an [apt]
+# section, when the Suite adds the controller to its fleet (POST /fleet). See README.md.
+
 [mqtt]
 broker = 136.144.208.208
 port = 28741
+# tls = yes
 username = CHANGE_ME
 password = CHANGE_ME
 
@@ -8,3 +15,5 @@ password = CHANGE_ME
 serial_number = CHANGE_ME
 app_id = CHANGE_ME
 topic_prefix = gocontroll
+# Hosts a legacy download_url may point to (https only), separated by commas.
+# download_hosts = updates.gocontroll.tech

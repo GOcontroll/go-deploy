@@ -4,8 +4,8 @@ After=network.target time-sync.target
 Wants=time-sync.target
 # Zonder config stopt go-deploy direct met exit 1, en Restart=always zou hem
 # dan op een nooit geprovisionde controller eindeloos elke 10 s herstarten.
-# Het install_script schrijft eerst de config en doet daarna systemctl restart;
-# dat toetst deze conditie opnieuw.
+# Het install_script en go-upload-server (POST /fleet) schrijven eerst de config
+# en doen daarna systemctl restart; dat toetst deze conditie opnieuw.
 ConditionPathExists=/etc/go-deploy/go-deploy.conf
 
 [Service]
@@ -16,6 +16,18 @@ RestartSec=10
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=go-deploy
+# /var/lib/go-deploy: ota.json and pending.json of fleet mode.
+StateDirectory=go-deploy
+StateDirectoryMode=0700
+# Hardening. go-deploy stays root: apt and dpkg need it. These limits also hold for what it
+# starts (post-install.sh, apt-get and the maintainer scripts of a package): no private /tmp of
+# other services, no kernel tunables, kernel modules or cgroups.
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
 
 [Install]
 WantedBy=multi-user.target

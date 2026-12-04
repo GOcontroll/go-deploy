@@ -1,30 +1,101 @@
 #!/usr/bin/env python3
-"""go-deploy — MQTT-driven update agent voor GOcontroll controllers."""
+"""go-deploy: the update agent of a GOcontroll Moduline Linux controller (L4, M1, HMI1).
+
+Two modes, chosen by the config file (/etc/go-deploy/go-deploy.conf):
+
+legacy  no [apt] section. The Moduline dashboard: a tarball, a version manifest and post-install.sh,
+        commanded over the dashboard's MQTT broker. The protocol is the one of go-deploy 1.4.
+fleet   an [apt] section (written by go-upload-server's POST /fleet). The fleet of a GOcontroll Suite
+        project: TLS to the project's broker, and the application only as the Debian package
+        gocontroll-application from the project's signed apt repository.
+
+Everything that decides something (config, commands, status, archives, apt command lines) is a
+plain function without MQTT, so it is tested without paho and without root (see tests/).
+"""
+
+from __future__ import annotations
 
 import configparser
-import grp
+import copy
 import hashlib
+import ipaddress
 import json
 import logging
 import os
-import pwd
+import posixpath
+import queue
+import re
 import shutil
 import signal
+import ssl
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
-from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import paho.mqtt.client as mqtt
+try:
+    import paho.mqtt.client as mqtt
+except ImportError:  # main() refuses to start without it; the tests stub it
+    mqtt = None  # type: ignore[assignment]
 
-VERSION = "1.4.5"
-TUNNEL_DEFAULT_DURATION = 3600  # veiligheidstimer voor een tunnel die zonder timer draait
+VERSION = "1.5.0"
+
+# ── Files ─────────────────────────────────────────────────────────────────────────────────────────
 CONFIG_PATH = os.environ.get("GO_DEPLOY_CONFIG", "/etc/go-deploy/go-deploy.conf")
-APP_STATE_FILE = "/etc/go-deploy/current-app.json"
+APP_STATE_FILE = "/etc/go-deploy/current-app.json"  # legacy: what the dashboard installed
+STATE_DIR = "/var/lib/go-deploy"
+OTA_FILE = STATE_DIR + "/ota.json"  # fleet: the last update this agent handled
+PENDING_FILE = STATE_DIR + "/pending.json"  # fleet: downloaded, installs at the next start
+DPKG_STATUS_FILE = "/var/lib/dpkg/status"
+APP_SHARE_DIR = "/usr/share/gocontroll-application"
+MODULES_FILE = "/lib/firmware/gocontroll/modules.json"
+OS_RELEASE_FILE = "/etc/os-release"
+DEVICETREE_DIR = "/sys/firmware/devicetree/base"
+
+# ── Defaults and limits ───────────────────────────────────────────────────────────────────────────
+DEFAULT_DOWNLOAD_HOSTS = ("updates.gocontroll.tech",)
+DEFAULT_APT_PACKAGE = "gocontroll-application"
+DEFAULT_APT_LIST = "/etc/apt/sources.list.d/gocontroll-fleet.list"
+TUNNEL_DEFAULT_DURATION = 3600  # safety timer for a tunnel that runs without one
+TUNNEL_MAX_DURATION = 24 * 3600
+STATUS_INTERVAL = 15 * 60
+PENDING_WAIT = 60  # seconds to wait for the broker before a pending install starts anyway
+MAX_MESSAGE_BYTES = 256 * 1024
+MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 10000
+MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+POST_INSTALL_TIMEOUT = 300
+APT_UPDATE_TIMEOUT = 600
+APT_INSTALL_TIMEOUT = 1800
+APT_LOCK_TIMEOUT = 120  # DPkg::Lock::Timeout: wait for another apt or dpkg instead of failing
+APT_LOCK_RETRIES = 4
+APT_LOCK_WAIT = 15
+LOG_TAIL = 4000
+
+# ── Validation (re.fullmatch everywhere: "$" would let a trailing newline through, \d any digit) ──
+RE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")  # serial and App ID, as POST /fleet
+RE_HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
+RE_VERSION = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}")
+RE_NUMERIC_VERSION = re.compile(r"[0-9]{1,9}(\.[0-9]{1,9}){0,7}")
+RE_REQ = re.compile(r"[A-Za-z0-9_-]{1,40}")
+RE_DEB_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]{1,63}")
+RE_SHA256 = re.compile(r"[0-9a-fA-F]{64}")
+RE_FILE_NAME = re.compile(r"[A-Za-z0-9._+-]{1,128}")
+RE_TOPIC_UNSAFE = re.compile(r"[+#\s\x00-\x1f\x7f]")
+
+OTA_STATES = ("downloading", "pending", "flashing", "done", "failed", "rejected")
+OTA_REASONS = ("busy", "invalid", "package", "download", "signature", "install", "downgrade")
+INSTALLED_STATES = ("install ok installed", "hold ok installed")
+
+ONLINE_TRUE = '{"online":true}'
+ONLINE_FALSE = '{"online":false}'
 
 logging.basicConfig(
     level=logging.INFO,
@@ -34,35 +105,219 @@ logging.basicConfig(
 log = logging.getLogger("go-deploy")
 
 
-def load_config(path: str) -> configparser.ConfigParser:
-    cfg = configparser.ConfigParser()
-    cfg["mqtt"] = {"broker": "localhost", "port": "1883"}
-    cfg["agent"] = {"topic_prefix": "gocontroll"}
-    if not cfg.read(path):
-        log.error("Config niet gevonden: %s", path)
-        sys.exit(1)
-    for key in ("serial_number", "app_id"):
-        if not cfg.get("agent", key, fallback=""):
-            log.error("Verplicht veld ontbreekt in config: [agent] %s", key)
-            sys.exit(1)
-    return cfg
+# ══ Config ════════════════════════════════════════════════════════════════════════════════════════
+
+class ConfigError(Exception):
+    """The config cannot be used. The message says why and never holds a password."""
 
 
-def read_app_state() -> dict:
+class Config:
+    """What go-deploy runs with (built by parse_config)."""
+
+    def __init__(self) -> None:
+        self.mode = "legacy"
+        self.serial = ""
+        self.app_id = ""
+        self.prefix = "gocontroll"
+        self.broker = "localhost"
+        self.port = 1883
+        self.tls = False
+        self.username: Optional[str] = None
+        self.password: Optional[str] = None
+        self.download_hosts: Tuple[str, ...] = DEFAULT_DOWNLOAD_HOSTS
+        self.apt_package = DEFAULT_APT_PACKAGE
+        self.apt_list = DEFAULT_APT_LIST
+
+    def __repr__(self) -> str:  # never the password
+        return "Config(mode=%r, serial=%r, app_id=%r, broker=%r, port=%r, tls=%r)" % (
+            self.mode, self.serial, self.app_id, self.broker, self.port, self.tls)
+
+
+def _euid() -> Optional[int]:
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid() if geteuid else None
+
+
+def secure_config_file(path: str) -> None:
+    """Refuse a config another user owns; make one that group or others can read 0600.
+
+    The config holds the broker password, and whoever can write it decides where this root process
+    connects to. A mode that is too open is fixed (and logged once: after the fix it is 0600).
+    """
+    st = os.stat(path)
+    euid = _euid()
+    if euid == 0 and st.st_uid != 0:
+        raise ConfigError("%s is owned by uid %d, not by root: not using it" % (path, st.st_uid))
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077:
+        try:
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            raise ConfigError("%s can be read by group or others (mode %04o) and could not be made "
+                              "0600: %s" % (path, mode, exc.strerror or exc))
+        log.warning("%s could be read by group or others (mode %04o): made it 0600", path, mode)
+
+
+def _config_error_text(exc: Exception) -> str:
+    """configparser's own messages can quote a line of the file (which may hold a password)."""
+    if isinstance(exc, configparser.MissingSectionHeaderError):
+        return "no [section] header before line %d" % exc.lineno
+    if isinstance(exc, configparser.ParsingError):
+        return "cannot parse line(s) %s" % ", ".join(str(n) for n, _line in exc.errors)
+    if isinstance(exc, (configparser.DuplicateSectionError, configparser.DuplicateOptionError)):
+        return str(exc).replace("\n", " ")
+    if isinstance(exc, configparser.InterpolationError):
+        return "[%s] %s has a '%%' that is not '%%%%'" % (exc.section, exc.option)
+    if isinstance(exc, UnicodeDecodeError):
+        return "not UTF-8"
+    return type(exc).__name__
+
+
+def _is_abs_normalised(path: Any) -> bool:
+    """An absolute, normalised POSIX path without control characters (not "/" itself)."""
+    return (isinstance(path, str) and path.startswith("/") and not path.startswith("//")
+            and path != "/" and not any(ord(c) < 0x20 or ord(c) == 0x7f for c in path)
+            and posixpath.normpath(path) == path)
+
+
+def _is_ip_address(host: str) -> bool:
     try:
-        with open(APP_STATE_FILE, "r") as f:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def new_config_parser() -> configparser.ConfigParser:
+    parser = configparser.ConfigParser()
+    parser["mqtt"] = {"broker": "localhost", "port": "1883"}
+    parser["agent"] = {"topic_prefix": "gocontroll"}
+    return parser
+
+
+def parse_config(parser: configparser.ConfigParser) -> Config:
+    """Check the config and choose the mode: fleet when there is an [apt] section."""
+
+    def get(section: str, key: str, fallback: str = "") -> str:
+        try:
+            return parser.get(section, key, fallback=fallback).strip()
+        except configparser.Error as exc:
+            raise ConfigError(_config_error_text(exc))
+
+    c = Config()
+    c.mode = "fleet" if parser.has_section("apt") else "legacy"
+    c.serial = get("agent", "serial_number")
+    c.app_id = get("agent", "app_id")
+    for key, value in (("serial_number", c.serial), ("app_id", c.app_id)):
+        if not value:
+            raise ConfigError("required field missing in config: [agent] %s" % key)
+    c.prefix = get("agent", "topic_prefix", "gocontroll") or "gocontroll"
+    if RE_TOPIC_UNSAFE.search(c.serial) or "/" in c.serial:
+        raise ConfigError("[agent] serial_number may not contain '/', '+', '#', blanks or control "
+                          "characters (it is part of every MQTT topic)")
+    if RE_TOPIC_UNSAFE.search(c.prefix) or c.prefix.startswith("/") or c.prefix.endswith("/"):
+        raise ConfigError("[agent] topic_prefix is not a valid MQTT topic prefix")
+
+    c.broker = get("mqtt", "broker", "localhost")
+    if not c.broker or RE_TOPIC_UNSAFE.search(c.broker) or "/" in c.broker:
+        raise ConfigError("[mqtt] broker is not a host name or address")
+    try:
+        c.port = int(get("mqtt", "port", "1883"))
+    except ValueError:
+        raise ConfigError("[mqtt] port is not a number")
+    if not 1 <= c.port <= 65535:
+        raise ConfigError("[mqtt] port is not between 1 and 65535")
+    try:
+        c.tls = parser.getboolean("mqtt", "tls", fallback=False)
+    except (ValueError, configparser.Error):
+        raise ConfigError("[mqtt] tls must be yes or no")
+    c.username = get("mqtt", "username") or None
+    c.password = get("mqtt", "password") or None
+
+    if c.mode == "fleet":
+        if not RE_NAME.fullmatch(c.serial):
+            raise ConfigError("[agent] serial_number is not a serial number")
+        if not RE_NAME.fullmatch(c.app_id):
+            raise ConfigError("[agent] app_id is not an App ID")
+        if not RE_HOST.fullmatch(c.broker) or _is_ip_address(c.broker):
+            raise ConfigError("fleet mode needs a DNS name in [mqtt] broker (TLS verifies it)")
+        if not c.tls:
+            raise ConfigError("fleet mode needs [mqtt] tls = yes")
+        if not c.password:
+            raise ConfigError("fleet mode needs [mqtt] password")
+        c.username = c.username or c.serial
+        c.apt_package = get("apt", "package", DEFAULT_APT_PACKAGE) or DEFAULT_APT_PACKAGE
+        if not RE_DEB_PACKAGE.fullmatch(c.apt_package):
+            raise ConfigError("[apt] package is not a Debian package name")
+        c.apt_list = get("apt", "list", DEFAULT_APT_LIST) or DEFAULT_APT_LIST
+        if not _is_abs_normalised(c.apt_list) or " " in c.apt_list:
+            raise ConfigError("[apt] list must be an absolute, normalised path")
+    else:
+        hosts = get("agent", "download_hosts")
+        if hosts:
+            names = tuple(h.lower() for h in re.split(r"[\s,]+", hosts) if h)
+            for name in names:
+                if not RE_HOST.fullmatch(name):
+                    raise ConfigError("[agent] download_hosts: %r is not a host name" % name)
+            c.download_hosts = names or DEFAULT_DOWNLOAD_HOSTS
+    return c
+
+
+def load_config(path: str) -> Config:
+    if not os.path.isfile(path):
+        raise ConfigError("config not found: %s" % path)
+    secure_config_file(path)
+    parser = new_config_parser()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            parser.read_file(f, source=path)
+    except (configparser.Error, UnicodeDecodeError) as exc:
+        raise ConfigError("cannot read %s: %s" % (path, _config_error_text(exc)))
+    except OSError as exc:
+        raise ConfigError("cannot read %s: %s" % (path, exc.strerror or exc))
+    return parse_config(parser)
+
+
+# ══ Small helpers ═════════════════════════════════════════════════════════════════════════════════
+
+def read_json(path: str) -> Any:
+    """The JSON in a file, or None when it is missing or unreadable."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
-        return {}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        log.warning("Cannot read %s: %s", path, exc)
+        return None
 
 
-def write_app_state(version: str, app_id: str) -> None:
+def write_json_atomic(path: str, data: Any, mode: int = 0o600) -> None:
+    """Write JSON atomically: a temp file in the same directory, fsync, chmod, rename."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp",
+                               dir=directory)
     try:
-        os.makedirs(os.path.dirname(APP_STATE_FILE), exist_ok=True)
-        with open(APP_STATE_FILE, "w") as f:
-            json.dump({"version": version, "app_id": app_id}, f)
-    except Exception as exc:
-        log.warning("Kan app state niet opslaan: %s", exc)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def remove_file(path: str) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
 
 
 def sha256_file(path: str) -> str:
@@ -71,6 +326,77 @@ def sha256_file(path: str) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def printable(value: Any, limit: int = 120) -> str:
+    """A value for a log line: no newlines or control characters, bounded."""
+    text = value if isinstance(value, str) else repr(value)
+    text = "".join(c if 0x20 <= ord(c) < 0x7f or ord(c) >= 0xa0 else "?" for c in text)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def tail(text: str, limit: int = LOG_TAIL) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else "..." + text[-limit:]
+
+
+def run_command(argv: List[str], timeout: float, env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
+    """Run a program (an argument list, never a shell). Returns (exit code, stdout+stderr)."""
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors="replace",
+                                timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return -1, "%s: timed out after %d s" % (argv[0], timeout)
+    except OSError as exc:
+        return -1, "%s: %s" % (argv[0], exc.strerror or exc)
+    return result.returncode, result.stdout or ""
+
+
+def start_thread(target: Callable[..., Any], args: tuple = (), name: str = "") -> None:
+    """Run target in a daemon thread (the tests replace this with a direct call)."""
+    threading.Thread(target=target, args=args, name=name, daemon=True).start()
+
+
+def tls_context() -> ssl.SSLContext:
+    """System CA store, certificate and host name verified, TLS 1.2 or newer."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+# ══ Legacy: the dashboard's tarball ═══════════════════════════════════════════════════════════════
+
+def read_app_state() -> dict:
+    data = read_json(APP_STATE_FILE)
+    return data if isinstance(data, dict) else {}
+
+
+def write_app_state(version: Any, app_id: str) -> None:
+    try:
+        write_json_atomic(APP_STATE_FILE, {"version": version, "app_id": app_id}, mode=0o644)
+    except Exception as exc:
+        log.warning("Kan app state niet opslaan: %s", exc)
+
+
+def legacy_status_json(status: str, version: Any, app_id: str, error: str = "") -> str:
+    """status/update of the dashboard protocol, byte for byte as go-deploy 1.4 sent it."""
+    return json.dumps({
+        "status": status,
+        "version": version,
+        "app_id": app_id,
+        "agent_version": VERSION,
+        **({"error": error} if error else {}),
+    })
+
+
+def legacy_version_ok(version: Any) -> bool:
+    if isinstance(version, bool):
+        return False
+    if isinstance(version, int):
+        return True
+    return (isinstance(version, str) and 0 < len(version) <= 64
+            and all(0x20 <= ord(c) < 0x7f for c in version))
 
 
 def _ntp_synchronized() -> bool:
@@ -93,11 +419,8 @@ def _ntp_synchronized() -> bool:
 def _wait_for_ntp_sync(timeout: float = 300.0, poll: float = 3.0) -> bool:
     """Wacht tot de klok via NTP gesynchroniseerd is, of timeout verstrijkt.
 
-    Vervangt de oude "klok > 2025-01-01" plausibility-check die te lax was: een
-    RTC-cached waarde kan ná 2025 staan maar vóór de NotBefore van het server
-    certificaat. We wachten nu op daadwerkelijke NTP-sync (zie _ntp_synchronized).
-    Bounded wait — zodat een eerste-provisie zonder bereikbare NTP gewoon faalt
-    en de worker kan retryen i.p.v. oneindig hangen.
+    Een RTC-cached waarde kan ná 2025 staan maar vóór de NotBefore van het server certificaat.
+    Bounded wait, zodat een eerste provisie zonder bereikbare NTP gewoon faalt.
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -109,17 +432,92 @@ def _wait_for_ntp_sync(timeout: float = 300.0, poll: float = 3.0) -> bool:
 
 def _is_cert_not_yet_valid(exc: BaseException) -> bool:
     msg = str(exc).lower()
-    return "certificate is not yet valid" in msg or "certificate_verify_failed" in msg and "not yet valid" in msg
+    return "certificate is not yet valid" in msg or (
+        "certificate_verify_failed" in msg and "not yet valid" in msg)
 
 
-def download_file(url: str, dest: str) -> None:
-    log.info("Downloading %s", url)
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "go-deploy/" + VERSION + " (GOcontroll)"},
-    )
+class DownloadRefused(Exception):
+    pass
+
+
+def check_download_url(url: Any, allowed_hosts: Tuple[str, ...]) -> Optional[str]:
+    """Why a download URL is refused, or None: https only, and only from an allowed host."""
+    if not isinstance(url, str) or not url:
+        return "download_url ontbreekt in MQTT payload"
+    if len(url) > 4096 or any(ord(c) <= 0x20 or ord(c) == 0x7f for c in url):
+        return "download_url has blanks or control characters"
     try:
-        _do_download(req, dest)
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        parts.port  # noqa: B018 (raises ValueError on a bad port)
+    except ValueError:
+        return "download_url is not a URL"
+    if parts.scheme != "https":
+        return "download_url is not https://"
+    if parts.username is not None or parts.password is not None:
+        return "download_url may not carry a user name or password"
+    if not host or host.lower() not in allowed_hosts:
+        return "download host %s is not in [agent] download_hosts" % printable(host or "")
+    return None
+
+
+def redact_url(url: str) -> str:
+    """A URL for the log: no query (a signed token) and no user info."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        netloc = parts.hostname or ""
+        if parts.port:
+            netloc += ":%d" % parts.port
+        return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except ValueError:
+        return "<invalid URL>"
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to an https URL on an allowed host."""
+
+    def __init__(self, allowed_hosts: Tuple[str, ...]) -> None:
+        super().__init__()
+        self.allowed_hosts = allowed_hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        reason = check_download_url(newurl, self.allowed_hosts)
+        if reason:
+            raise urllib.error.HTTPError(req.full_url, code, "redirect refused: " + reason,
+                                         headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _do_download(opener: urllib.request.OpenerDirector, req: urllib.request.Request, dest: str,
+                 max_bytes: int) -> None:
+    with opener.open(req, timeout=120) as resp, open(dest, "wb") as f:
+        length = resp.headers.get("Content-Length")
+        if length and length.isdigit() and int(length) > max_bytes:
+            raise DownloadRefused("download is larger than %d bytes" % max_bytes)
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise DownloadRefused("download is larger than %d bytes" % max_bytes)
+            f.write(chunk)
+
+
+def download_file(url: str, dest: str, allowed_hosts: Tuple[str, ...],
+                  max_bytes: int = MAX_DOWNLOAD_BYTES) -> None:
+    reason = check_download_url(url, allowed_hosts)
+    if reason:
+        raise DownloadRefused(reason)
+    log.info("Downloading %s", redact_url(url))
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=tls_context()), _SafeRedirectHandler(allowed_hosts))
+    req = urllib.request.Request(url, headers={"User-Agent": "go-deploy/" + VERSION + " (GOcontroll)"})
+    try:
+        _do_download(opener, req, dest, max_bytes)
+    except DownloadRefused:
+        raise
     except Exception as exc:
         if not _is_cert_not_yet_valid(exc):
             raise
@@ -128,223 +526,802 @@ def download_file(url: str, dest: str) -> None:
             log.error("NTP-sync niet bereikt binnen timeout — update afbreken")
             raise
         log.info("NTP-sync bevestigd — download opnieuw proberen")
-        _do_download(req, dest)
+        _do_download(opener, req, dest, max_bytes)
     log.info("Download klaar — %d bytes", os.path.getsize(dest))
 
 
-def _do_download(req: urllib.request.Request, dest: str) -> None:
-    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as f:
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            f.write(chunk)
+# ── Archives ──────────────────────────────────────────────────────────────────────────────────────
+
+class UnsafeArchive(Exception):
+    pass
 
 
-def _place_files_from_manifest(work: str, files_spec: list) -> tuple:
+def tar_member_problem(member: tarfile.TarInfo) -> Optional[str]:
+    """Why a tar member may not be extracted, or None (the rules of tarfile's 'data' filter)."""
+    name = member.name
+    if not name or "\x00" in name or "\\" in name:
+        return "invalid name"
+    if name.startswith("/") or re.match(r"[A-Za-z]:", name):
+        return "absolute name"
+    if ".." in name.split("/"):
+        return "name with '..'"
+    if member.issym() or member.islnk():
+        return "link"
+    if member.ischr() or member.isblk() or member.isfifo():
+        return "device or fifo"
+    if not (member.isfile() or member.isdir()):
+        return "not a regular file or directory"
+    return None
+
+
+def _sanitised_member(member: tarfile.TarInfo) -> tarfile.TarInfo:
+    """What the 'data' filter does to a member, by hand (Python without tarfile.data_filter)."""
+    m = copy.copy(member)
+    mode = member.mode & 0o755  # no setuid/setgid/sticky, no write for group or others
+    if member.isfile():
+        if not mode & 0o100:
+            mode &= ~0o111
+        mode |= 0o600
+    else:
+        mode = 0o755
+    m.mode = mode
+    m.uid = m.gid = 0  # owned by root, never by the archive's user
+    m.uname = m.gname = ""
+    return m
+
+
+def _within(path: str, directory: str) -> bool:
+    try:
+        return os.path.commonpath([path, directory]) == directory
+    except ValueError:
+        return False
+
+
+def _tar_has_data_filter() -> bool:
+    """Python 3.12+, and the 3.9-3.11 updates that backported PEP 706."""
+    return hasattr(tarfile, "data_filter")
+
+
+def safe_extract(tar_path: str, dest: str) -> int:
+    """Extract a .tar.gz into dest, refusing the whole archive if one member is unsafe."""
+    dest_real = os.path.realpath(dest)
+    with tarfile.open(tar_path, "r:gz") as tar:
+        members = []
+        total = 0
+        for member in tar:
+            problem = tar_member_problem(member)
+            if problem:
+                raise UnsafeArchive("%s: %s" % (printable(member.name), problem))
+            target = os.path.realpath(os.path.join(dest_real, member.name))
+            if not _within(target, dest_real):
+                raise UnsafeArchive("%s: outside the archive" % printable(member.name))
+            total += member.size
+            members.append(member)
+            if len(members) > MAX_ARCHIVE_MEMBERS or total > MAX_ARCHIVE_BYTES:
+                raise UnsafeArchive("archive is too large")
+        if _tar_has_data_filter():
+            tar.extractall(dest_real, members=members, filter="data")
+        else:
+            for member in members:
+                tar.extract(_sanitised_member(member), dest_real, set_attrs=True,
+                            numeric_owner=True)
+    return len(members)
+
+
+# ── Version manifest ──────────────────────────────────────────────────────────────────────────────
+
+def safe_relative_path(path: Any) -> Optional[str]:
+    """A normalised relative path that stays inside its directory, or None."""
+    if not isinstance(path, str) or not path or "\x00" in path or "\\" in path:
+        return None
+    if path.startswith("/"):
+        return None
+    norm = posixpath.normpath(path)
+    if norm in (".", "..") or norm.startswith("../") or norm.startswith("/"):
+        return None
+    return norm
+
+
+def validate_manifest(files_spec: Any) -> Tuple[Optional[List[dict]], str]:
+    """Check payload.files before anything is downloaded. Returns (entries, error)."""
+    if files_spec is None:
+        return [], ""
+    if not isinstance(files_spec, list):
+        return None, "files is not a list"
+    entries = []
+    for spec in files_spec:
+        if not isinstance(spec, dict):
+            return None, "manifest entry is not an object: %s" % printable(spec)
+        src = spec.get("source") or ""
+        dst = spec.get("destination") or ""
+        if not src or not dst:
+            return None, "manifest-entry mist source/destination: %s" % printable(spec)
+        src_n = safe_relative_path(src)
+        if src_n is None:
+            return None, "manifest source must be a relative path inside the tarball: %s" % printable(src)
+        if not _is_abs_normalised(dst):
+            return None, "manifest destination must be an absolute, normalised path: %s" % printable(dst)
+        sha = spec.get("sha256")
+        if sha not in (None, ""):
+            if not isinstance(sha, str) or not RE_SHA256.fullmatch(sha):
+                return None, "manifest sha256 of %s is not a SHA-256" % src_n
+            sha = sha.lower()
+        else:
+            sha = None
+        for key in ("owner", "group"):
+            value = spec.get(key)
+            if value not in (None, "") and (not isinstance(value, str) or not RE_FILE_NAME.fullmatch(value)):
+                return None, "manifest %s of %s is not a name" % (key, src_n)
+        entries.append({"source": src_n, "destination": dst, "sha256": sha,
+                        "mode": spec.get("mode"), "owner": spec.get("owner") or None,
+                        "group": spec.get("group") or None})
+    return entries, ""
+
+
+def _parse_mode(mode: Any) -> Optional[int]:
+    if mode in (None, ""):
+        return None
+    try:
+        value = int(str(mode), 8)
+    except ValueError:
+        return None
+    return value if 0 <= value <= 0o7777 else None
+
+
+def _place_files_from_manifest(work: str, entries: List[dict], root: str = "") -> Tuple[bool, str]:
     """Plaats elke entry uit het versie-manifest op de juiste pad-bestemming.
 
-    Per entry: SHA256 verifieren (als opgegeven), doel-directory aanmaken, atomic
-    via tmp + os.replace, daarna chmod en chown. Faalt hard zodra één file mist
-    of niet geverifieerd kan worden — partial installs zijn een grotere bron van
-    bugs dan een geweigerde update.
+    Per entry: SHA256 verifieren (als opgegeven), doel-directory aanmaken, atomic via een
+    tijdelijk bestand met een onvoorspelbare naam in dezelfde directory + os.replace, daarna chmod
+    en chown. Faalt hard zodra één file mist of niet geverifieerd kan worden. `root` is een
+    voorvoegsel voor de tests (zoals DESTDIR); op de controller leeg.
     """
-    for spec in files_spec:
-        src_rel = spec.get("source") or ""
-        dst = spec.get("destination") or ""
-        if not src_rel or not dst:
-            return False, f"manifest-entry mist source/destination: {spec!r}"
-        src = os.path.join(work, src_rel)
-        if not os.path.isfile(src):
-            return False, f"file ontbreekt in tarball: {src_rel}"
-        expected_sha = spec.get("sha256")
-        if expected_sha:
+    work_real = os.path.realpath(work)
+    for spec in entries:
+        src_rel, dst_name = spec["source"], spec["destination"]
+        dst = root + dst_name
+        src = os.path.realpath(os.path.join(work_real, src_rel))
+        if not _within(src, work_real) or not os.path.isfile(src):
+            return False, "file ontbreekt in tarball: %s" % src_rel
+        if spec["sha256"]:
             actual = sha256_file(src)
-            if actual != expected_sha:
-                return False, f"SHA256 mismatch op {src_rel}: verwacht={expected_sha} ontvangen={actual}"
+            if actual != spec["sha256"]:
+                return False, "SHA256 mismatch op %s: verwacht=%s ontvangen=%s" % (
+                    src_rel, spec["sha256"], actual)
+        directory = os.path.dirname(dst) or "/"
         try:
-            os.makedirs(os.path.dirname(dst) or "/", exist_ok=True)
+            os.makedirs(directory, exist_ok=True)
         except OSError as exc:
-            return False, f"kan doel-directory niet aanmaken voor {dst}: {exc}"
-        tmp_dst = dst + ".go-deploy.tmp"
+            return False, "kan doel-directory niet aanmaken voor %s: %s" % (dst, exc)
         try:
-            shutil.copyfile(src, tmp_dst)
+            fd, tmp_dst = tempfile.mkstemp(prefix="." + os.path.basename(dst) + ".",
+                                           suffix=".go-deploy.tmp", dir=directory)
         except OSError as exc:
-            return False, f"copy naar {tmp_dst} mislukt: {exc}"
-        mode_str = spec.get("mode")
-        if mode_str:
-            try:
-                os.chmod(tmp_dst, int(str(mode_str), 8))
-            except (ValueError, OSError) as exc:
-                log.warning("chmod %s op %s mislukt: %s", mode_str, tmp_dst, exc)
-        owner = spec.get("owner")
-        group = spec.get("group")
-        if owner or group:
-            try:
-                uid = pwd.getpwnam(owner).pw_uid if owner else -1
-                gid = grp.getgrnam(group).gr_gid if group else -1
-                os.chown(tmp_dst, uid, gid)
-            except (KeyError, PermissionError, OSError) as exc:
-                log.warning("chown %s:%s op %s mislukt: %s", owner, group, tmp_dst, exc)
+            return False, "tijdelijk bestand in %s mislukt: %s" % (directory, exc)
         try:
+            with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+                shutil.copyfileobj(inp, out)
+                out.flush()
+                os.fsync(out.fileno())
+            mode = _parse_mode(spec["mode"])
+            if spec["mode"] not in (None, "") and mode is None:
+                log.warning("Ongeldige mode %s voor %s — 0644 gebruikt", printable(spec["mode"]), dst)
+            os.chmod(tmp_dst, 0o644 if mode is None else mode)
+            owner, group = spec["owner"], spec["group"]
+            if owner or group:
+                try:
+                    import grp
+                    import pwd
+                    uid = pwd.getpwnam(owner).pw_uid if owner else -1
+                    gid = grp.getgrnam(group).gr_gid if group else -1
+                    os.chown(tmp_dst, uid, gid)
+                except (ImportError, KeyError, OSError) as exc:
+                    log.warning("chown %s:%s op %s mislukt: %s", owner, group, dst, exc)
             os.replace(tmp_dst, dst)
         except OSError as exc:
-            try: os.remove(tmp_dst)
-            except OSError: pass
-            return False, f"atomic replace naar {dst} mislukt: {exc}"
-        log.info("Geplaatst: %s → %s", src_rel, dst)
+            try:
+                os.remove(tmp_dst)
+            except OSError:
+                pass
+            return False, "atomic replace naar %s mislukt: %s" % (dst, exc)
+        log.info("Geplaatst: %s → %s", src_rel, dst_name)
     return True, ""
 
 
-def install_update(payload: dict) -> tuple:
+def install_update(payload: dict, allowed_hosts: Tuple[str, ...], root: str = "") -> Tuple[bool, str]:
+    """The legacy update: tarball → sha256 → safe extraction → files → post-install.sh."""
     url = payload.get("download_url")
     version = payload.get("version", "onbekend")
     expected_sha256 = payload.get("sha256")
 
     if not url:
         return False, "download_url ontbreekt in MQTT payload"
+    if not expected_sha256:
+        return False, "sha256 ontbreekt in MQTT payload — update geweigerd"
+    if not isinstance(expected_sha256, str) or not RE_SHA256.fullmatch(expected_sha256):
+        return False, "sha256 in MQTT payload is geen SHA-256"
+    reason = check_download_url(url, allowed_hosts)
+    if reason:
+        return False, "download geweigerd: " + reason
+    entries, err_msg = validate_manifest(payload.get("files"))
+    if entries is None:
+        return False, err_msg
 
     with tempfile.TemporaryDirectory(prefix="go-deploy-") as work:
         tarball = os.path.join(work, "update.tar.gz")
+        extract_dir = os.path.join(work, "x")
+        os.mkdir(extract_dir, 0o700)
 
         try:
-            download_file(url, tarball)
+            download_file(url, tarball, allowed_hosts)
         except Exception as exc:
-            return False, f"Download mislukt: {exc}"
+            return False, "Download mislukt: %s" % exc
 
-        if expected_sha256:
-            actual = sha256_file(tarball)
-            if actual != expected_sha256:
-                return False, (
-                    f"SHA256 verificatie mislukt — "
-                    f"verwacht={expected_sha256} ontvangen={actual}"
-                )
-            log.info("SHA256 verificatie OK")
-        else:
-            log.warning("Geen SHA256 in payload — verificatie overgeslagen")
+        actual = sha256_file(tarball)
+        if actual != expected_sha256.lower():
+            return False, ("SHA256 verificatie mislukt — verwacht=%s ontvangen=%s"
+                           % (expected_sha256, actual))
+        log.info("SHA256 verificatie OK")
 
         try:
-            with tarfile.open(tarball, "r:gz") as tar:
-                tar.extractall(work)
-            log.info("Tarball uitgepakt")
+            count = safe_extract(tarball, extract_dir)
+            log.info("Tarball uitgepakt (%d entries)", count)
+        except UnsafeArchive as exc:
+            return False, "Tarball geweigerd: %s" % exc
         except Exception as exc:
-            return False, f"Uitpakken mislukt: {exc}"
+            return False, "Uitpakken mislukt: %s" % exc
 
-        # Plaats files volgens het versie-manifest dat de Worker in payload.files
-        # heeft meegestuurd. Zonder deze stap blijft de tarball uitsluitend
-        # post-install.sh draaien en komen artefacten als /usr/simulink/*.elf nooit
-        # op hun bestemming (zie docs/update-flow.md voor het ontwerp).
-        manifest_files = payload.get("files") or []
-        if manifest_files:
-            ok, err_msg = _place_files_from_manifest(work, manifest_files)
+        # Plaats files volgens het versie-manifest dat de Worker in payload.files meestuurt;
+        # zonder deze stap draait alleen post-install.sh (zie docs/update-flow.md van de Worker).
+        if entries:
+            ok, err_msg = _place_files_from_manifest(extract_dir, entries, root)
             if not ok:
                 return False, err_msg
-            log.info("Files geplaatst volgens manifest: %d", len(manifest_files))
+            log.info("Files geplaatst volgens manifest: %d", len(entries))
         else:
             log.info("Geen files-mapping in payload — alleen post-install.sh wordt uitgevoerd")
 
-        post_install = os.path.join(work, "files", "post-install.sh")
-        if os.path.isfile(post_install):
+        post_install = os.path.join(extract_dir, "files", "post-install.sh")
+        if os.path.isfile(post_install) and not os.path.islink(post_install):
             os.chmod(post_install, 0o755)
             log.info("post-install.sh uitvoeren")
-            result = subprocess.run(
-                ["/bin/bash", post_install],
-                cwd=work,
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
+            try:
+                result = subprocess.run(
+                    ["/bin/bash", post_install],
+                    cwd=extract_dir, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    errors="replace", timeout=POST_INSTALL_TIMEOUT,
+                )
+            except subprocess.TimeoutExpired:
+                return False, "post-install.sh afgebroken na %d s" % POST_INSTALL_TIMEOUT
+            except OSError as exc:
+                return False, "post-install.sh niet te starten: %s" % exc
             if result.stdout.strip():
-                log.info("post-install stdout:\n%s", result.stdout.strip())
+                log.info("post-install stdout:\n%s", tail(result.stdout))
             if result.stderr.strip():
-                log.warning("post-install stderr:\n%s", result.stderr.strip())
+                log.warning("post-install stderr:\n%s", tail(result.stderr))
             if result.returncode != 0:
-                return False, f"post-install.sh afgebroken met exitcode {result.returncode}"
+                return False, "post-install.sh afgebroken met exitcode %d" % result.returncode
         else:
             log.warning("Geen post-install.sh in tarball — handmatige installatie vereist")
 
-    log.info("Update naar versie %s succesvol afgerond", version)
+    log.info("Update naar versie %s succesvol afgerond", printable(version))
     return True, ""
 
 
-class Agent:
-    def __init__(self, cfg: configparser.ConfigParser):
-        self.serial = cfg["agent"]["serial_number"].strip()
-        self.app_id = cfg["agent"]["app_id"].strip()
-        self.prefix = cfg["agent"].get("topic_prefix", "gocontroll").strip()
-        self.broker   = cfg["mqtt"]["broker"].strip()
-        self.port     = int(cfg["mqtt"].get("port", 1883))
-        self.username = cfg["mqtt"].get("username", "").strip() or None
-        self.password = cfg["mqtt"].get("password", "").strip() or None
+# ══ Fleet: commands ═══════════════════════════════════════════════════════════════════════════════
 
-        self.cmd_topic        = f"{self.prefix}/{self.serial}/cmd/update"
-        self.status_topic     = f"{self.prefix}/{self.serial}/status/update"
-        self.cmd_tunnel_topic    = f"{self.prefix}/{self.serial}/cmd/tunnel"
-        self.status_tunnel_topic = f"{self.prefix}/{self.serial}/status/tunnel"
-        self._busy = False
-        self._tunnel_timer: threading.Timer | None = None
-        self._tunnel_deadline: float | None = None
+class Rejection(Exception):
+    """A cmd/update that is refused; version/req/install are what could be read safely."""
 
-        self.client = mqtt.Client(
-            client_id=f"go-deploy-{self.serial}",
-            protocol=mqtt.MQTTv311,
-            clean_session=True,
-        )
-        if self.username:
-            self.client.username_pw_set(self.username, self.password)
+    def __init__(self, reason: str, version: Optional[str] = None, req: Optional[str] = None,
+                 install: Optional[str] = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.version = version
+        self.req = req
+        self.install = install
+
+
+def parse_update_command(raw: bytes, package: str) -> Dict[str, str]:
+    """cmd/update of the fleet: exactly {apt: {package}, version, install, req}.
+
+    Returns {version, install, req}; raises Rejection("invalid" | "package").
+    """
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Rejection("invalid")
+    if not isinstance(payload, dict):
+        raise Rejection("invalid")
+    version, req, install = payload.get("version"), payload.get("req"), payload.get("install")
+    v = version if isinstance(version, str) and RE_VERSION.fullmatch(version) else None
+    r = req if isinstance(req, str) and RE_REQ.fullmatch(req) else None
+    i = install if isinstance(install, str) and install in ("now", "boot") else None
+    if "download_url" in payload or set(payload) != {"apt", "version", "install", "req"}:
+        raise Rejection("invalid", v, r, i)  # fleet mode installs only through apt
+    apt = payload["apt"]
+    if not isinstance(apt, dict) or set(apt) != {"package"} or not isinstance(apt["package"], str):
+        raise Rejection("invalid", v, r, i)
+    if v is None or r is None or i is None:
+        raise Rejection("invalid", v, r, i)
+    if apt["package"] != package:
+        raise Rejection("package", v, r, i)
+    return {"version": v, "install": i, "req": r}
+
+
+def parse_ping(raw: bytes) -> Optional[str]:
+    """The req of a cmd/ping, when it is a valid one."""
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    req = payload.get("req") if isinstance(payload, dict) else None
+    return req if isinstance(req, str) and RE_REQ.fullmatch(req) else None
+
+
+def compare_versions(a: str, b: str, runner: Callable[..., Tuple[int, str]] = None) -> int:
+    """-1, 0 or 1 as Debian orders versions. Raises ValueError when they cannot be compared."""
+    if a == b:
+        return 0
+    if RE_NUMERIC_VERSION.fullmatch(a) and RE_NUMERIC_VERSION.fullmatch(b):
+        ta = tuple(int(x) for x in a.split("."))
+        tb = tuple(int(x) for x in b.split("."))
+        return (ta > tb) - (ta < tb)
+    if a.startswith("-") or b.startswith("-") or not a or not b:
+        raise ValueError("not a version")
+    run = runner or run_command
+    rc, _out = run(["dpkg", "--compare-versions", a, "lt", b], 10)
+    if rc == 0:
+        return -1
+    rc2, _out = run(["dpkg", "--compare-versions", a, "gt", b], 10)
+    if rc2 == 0:
+        return 1
+    if rc == 1 and rc2 == 1:
+        return 0
+    raise ValueError("dpkg cannot compare %s and %s" % (printable(a), printable(b)))
+
+
+# ══ Fleet: apt ════════════════════════════════════════════════════════════════════════════════════
+
+SIGNATURE_MARKERS = ("NO_PUBKEY", "not signed", "BADSIG", "is not valid", "EXPKEYSIG",
+                     "REVKEYSIG", "signatures were invalid", "signature verification")
+APT_LOCK_MARKERS = ("Could not get lock", "Unable to lock", "Unable to acquire the dpkg frontend lock")
+
+
+def apt_update_command(sources_list: str) -> List[str]:
+    """apt-get update of the fleet source only; the other lists stay as they are."""
+    return ["apt-get", "update",
+            "-o", "Dir::Etc::sourcelist=" + sources_list,
+            "-o", "Dir::Etc::sourceparts=-",
+            "-o", "APT::Get::List-Cleanup=0"]
+
+
+def apt_download_command(package: str, version: str, allow_downgrades: bool = False,
+                         reinstall: bool = False) -> List[str]:
+    cmd = ["apt-get", "-y", "-o", "DPkg::Lock::Timeout=%d" % APT_LOCK_TIMEOUT, "--download-only"]
+    if allow_downgrades:
+        cmd.append("--allow-downgrades")
+    if reinstall:
+        cmd.append("--reinstall")
+    return cmd + ["install", "%s=%s" % (package, version)]
+
+
+def apt_install_command(package: str, version: str, allow_downgrades: bool = False,
+                        no_download: bool = False, reinstall: bool = False) -> List[str]:
+    """Install exactly this version; --no-remove: a release never removes another package."""
+    cmd = ["apt-get", "-y",
+           "-o", "Dpkg::Options::=--force-confdef",
+           "-o", "Dpkg::Options::=--force-confold",
+           "-o", "DPkg::Lock::Timeout=%d" % APT_LOCK_TIMEOUT,
+           "--no-remove"]
+    if allow_downgrades:
+        cmd.append("--allow-downgrades")
+    if no_download:
+        cmd.append("--no-download")
+    if reinstall:
+        cmd.append("--reinstall")
+    return cmd + ["install", "%s=%s" % (package, version)]
+
+
+def apt_environment() -> Dict[str, str]:
+    env = dict(os.environ)
+    env.update({"DEBIAN_FRONTEND": "noninteractive", "APT_LISTCHANGES_FRONTEND": "none",
+                "LC_ALL": "C", "LANG": "C"})  # C: the output is read for signature errors
+    env.setdefault("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+    return env
+
+
+def _names_signature(line: str) -> bool:
+    # "Release file ... is not valid yet" is the clock, not the key.
+    return any(m in line for m in SIGNATURE_MARKERS) and "not valid yet" not in line
+
+
+def classify_apt_update(returncode: int, output: str) -> Optional[str]:
+    """None when apt-get update of the fleet source worked, else "signature" or "download".
+
+    apt-get update can exit 0 and still not have read the source (a W: line, old lists kept), so
+    errors and failing warnings in the output count too.
+    """
+    lines = [line.strip() for line in output.splitlines()]
+    failed = returncode != 0 or any(
+        line.startswith(("E:", "Err:"))
+        or (line.startswith("W:") and (_names_signature(line) or "Failed to fetch" in line
+                                       or "failed to download" in line))
+        for line in lines)
+    if not failed:
+        return None
+    return "signature" if any(_names_signature(line) for line in lines) else "download"
+
+
+class Apt:
+    """The apt-get calls of the fleet; `runner` and `sleep` are replaceable for the tests."""
+
+    def __init__(self, package: str, sources_list: str,
+                 runner: Optional[Callable[..., Tuple[int, str]]] = None,
+                 sleep: Callable[[float], Any] = time.sleep) -> None:
+        self.package = package
+        self.sources_list = sources_list
+        self._runner = runner or run_command
+        self._sleep = sleep
+
+    def _run(self, argv: List[str], timeout: float) -> Tuple[int, str]:
+        rc, out = -1, ""
+        for attempt in range(APT_LOCK_RETRIES + 1):
+            log.info("Running: %s", " ".join(argv))
+            rc, out = self._runner(argv, timeout, apt_environment())
+            if rc == 0 or not any(m in out for m in APT_LOCK_MARKERS) or attempt == APT_LOCK_RETRIES:
+                break
+            log.warning("apt is locked by another process: trying again in %d s", APT_LOCK_WAIT)
+            self._sleep(APT_LOCK_WAIT)
+        return rc, out
+
+    def update(self) -> Optional[str]:
+        rc, out = self._run(apt_update_command(self.sources_list), APT_UPDATE_TIMEOUT)
+        reason = classify_apt_update(rc, out)
+        if reason:
+            log.error("apt-get update of the fleet source failed (%s):\n%s", reason, tail(out))
+        return reason
+
+    def download(self, version: str, allow_downgrades: bool, reinstall: bool) -> bool:
+        rc, out = self._run(apt_download_command(self.package, version, allow_downgrades, reinstall),
+                            APT_INSTALL_TIMEOUT)
+        if rc != 0:
+            log.error("Downloading %s %s failed:\n%s", self.package, version, tail(out))
+        return rc == 0
+
+    def install(self, version: str, allow_downgrades: bool = False, no_download: bool = False,
+                reinstall: bool = False) -> Tuple[bool, str]:
+        rc, out = self._run(apt_install_command(self.package, version, allow_downgrades,
+                                                no_download, reinstall), APT_INSTALL_TIMEOUT)
+        return rc == 0, out
+
+
+# ══ Fleet: status ═════════════════════════════════════════════════════════════════════════════════
+
+def dpkg_package_state(package: str, status_file: str) -> Tuple[Optional[str], Optional[str]]:
+    """(Status, Version) of a package in dpkg's status file, (None, None) when it has none."""
+    try:
+        f = open(status_file, "r", encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    with f:
+        fields: Dict[str, str] = {}
+        for line in f:
+            line = line.rstrip("\n")
+            if not line.strip():
+                if fields.get("Package") == package:
+                    return fields.get("Status"), fields.get("Version")
+                fields = {}
+                continue
+            if line[0] in " \t":
+                continue
+            key, sep, value = line.partition(":")
+            if sep:
+                fields[key] = value.strip()
+        if fields.get("Package") == package:
+            return fields.get("Status"), fields.get("Version")
+    return None, None
+
+
+def dpkg_installed_version(package: str, status_file: str) -> Optional[str]:
+    state, version = dpkg_package_state(package, status_file)
+    if state in INSTALLED_STATES and version and legacy_version_ok(version):
+        return version
+    return None
+
+
+def read_text_value(path: str) -> Optional[str]:
+    """A device-tree string property (NUL stripped), or None."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(512)
+    except OSError:
+        return None
+    text = data.replace(b"\x00", b"").decode("utf-8", "replace").strip()
+    text = "".join(c for c in text if 0x20 <= ord(c) != 0x7f)
+    return text or None
+
+
+def os_codename(path: str) -> Optional[str]:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep and key == "VERSION_CODENAME":
+                    value = value.strip().strip('"').strip("'")
+                    return value if re.fullmatch(r"[A-Za-z0-9._-]{1,32}", value) else None
+    except OSError:
+        return None
+    return None
+
+
+def read_modules(path: str) -> List[Dict[str, Any]]:
+    """slots[] of go-modules' modules.json as {slot, article, sw}. Never runs go-modules scan."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return []
+    slots = data.get("slots") if isinstance(data, dict) else None
+    if not isinstance(slots, list):
+        return []
+    modules = []
+    for entry in slots[:32]:
+        if not isinstance(entry, dict):
+            continue
+        slot = entry.get("slot")
+        if not isinstance(slot, int) or isinstance(slot, bool):
+            continue
+        article = entry.get("article_number")
+        if isinstance(article, bool):
+            article = None
+        elif isinstance(article, int):
+            article = str(article) if article > 0 else None
+        elif not (isinstance(article, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,32}", article)):
+            article = None
+        sw = entry.get("firmware_version")
+        if not (isinstance(sw, str) and re.fullmatch(r"[A-Za-z0-9._+-]{1,32}", sw)):
+            sw = None
+        modules.append({"slot": slot, "article": article, "sw": sw})
+    modules.sort(key=lambda m: m["slot"])
+    return modules
+
+
+def _interface_rank(name: str) -> int:
+    if name.startswith(("eth", "en")):
+        return 0
+    if name.startswith("wl"):
+        return 1
+    if name.startswith(("ww", "ppp", "usb", "rmnet")):
+        return 2
+    return 3
+
+
+def pick_ipv4(interfaces: Any) -> Optional[str]:
+    """The first global IPv4 address of `ip -j addr` output, Ethernet first, then Wi-Fi, 4G."""
+    if not isinstance(interfaces, list):
+        return None
+    best: Optional[Tuple[Tuple[int, int, int], str]] = None
+    for index, iface in enumerate(interfaces):
+        if not isinstance(iface, dict):
+            continue
+        name = str(iface.get("ifname", ""))
+        if name == "lo":
+            continue
+        up = iface.get("operstate") in ("UP", "UNKNOWN")
+        for addr in iface.get("addr_info") or []:
+            if not isinstance(addr, dict) or addr.get("family") != "inet":
+                continue
+            if addr.get("scope") != "global":
+                continue
+            local = addr.get("local")
+            if not isinstance(local, str):
+                continue
+            try:
+                ip = ipaddress.IPv4Address(local)
+            except (ipaddress.AddressValueError, ValueError):
+                continue
+            if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+                continue
+            key = (_interface_rank(name), 0 if up else 1, index)
+            if best is None or key < best[0]:
+                best = (key, str(ip))
+    return best[1] if best else None
+
+
+def read_ipv4(runner: Optional[Callable[..., Tuple[int, str]]] = None) -> Optional[str]:
+    rc, out = (runner or run_command)(["ip", "-4", "-j", "addr", "show", "scope", "global"], 5)
+    if rc != 0:
+        return None
+    try:
+        return pick_ipv4(json.loads(out))
+    except ValueError:
+        return None
+
+
+_hash_cache: Dict[Tuple[str, int, int, int], str] = {}
+
+
+def _cached_sha256(path: str) -> str:
+    st = os.stat(path)
+    key = (path, st.st_size, st.st_mtime_ns, st.st_ino)
+    digest = _hash_cache.get(key)
+    if digest is None:
+        if len(_hash_cache) > 64:
+            _hash_cache.clear()
+        digest = _hash_cache[key] = sha256_file(path)
+    return digest
+
+
+def application_is_local(share_dir: str, root: str = "") -> bool:
+    """True when a file the package placed differs from the package's copy (put there by Flash).
+
+    `root` prefixes the destinations for the tests (like DESTDIR); empty on a controller.
+    """
+    try:
+        with open(share_dir + "/files.list", "r", encoding="utf-8") as f:
+            lines = f.read(65536).splitlines()
+    except OSError:
+        return False
+    for line in lines[:64]:
+        parts = line.split(" ")
+        if len(parts) != 3 or not RE_FILE_NAME.fullmatch(parts[0]) or parts[0] in (".", ".."):
+            continue
+        name, destination = parts[0], parts[1]
+        if not _is_abs_normalised(destination):
+            continue
+        packaged = share_dir + "/files/" + name
+        placed = root + destination
+        try:
+            if not os.path.isfile(packaged):
+                continue
+            if not os.path.isfile(placed):
+                return True
+            if _cached_sha256(packaged) != _cached_sha256(placed):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def ota_record(state: str, version: Optional[str], req: Optional[str], install: Optional[str],
+               reason: Optional[str] = None) -> Dict[str, Any]:
+    return {"target": "application", "state": state, "version": version, "req": req,
+            "install": install, "reason": reason}
+
+
+def load_ota(path: str) -> Optional[Dict[str, Any]]:
+    data = read_json(path)
+    if not isinstance(data, dict) or data.get("state") not in OTA_STATES:
+        return None
+    reason = data.get("reason")
+    return ota_record(data["state"], data.get("version"), data.get("req"), data.get("install"),
+                      reason if reason in OTA_REASONS else None)
+
+
+def load_pending(path: str) -> Optional[Dict[str, str]]:
+    data = read_json(path)
+    if not isinstance(data, dict):
+        return None
+    version, req = data.get("version"), data.get("req")
+    if not (isinstance(version, str) and RE_VERSION.fullmatch(version)):
+        return None
+    if not (isinstance(req, str) and RE_REQ.fullmatch(req)):
+        return None
+    return {"version": version, "req": req}
+
+
+def build_status(app_id: str, package: str, *, dpkg_status: str, share_dir: str,
+                 modules_file: str, os_release: str, devicetree: str, ota_file: str,
+                 ip_reader: Callable[[], Optional[str]] = read_ipv4,
+                 root: str = "") -> Dict[str, Any]:
+    """status/update of the fleet (§2.2), from files only (and `ip -j addr`)."""
+    version = dpkg_installed_version(package, dpkg_status)
+    return {
+        "platform": "linux",
+        "app_id": app_id,
+        "version": version,
+        "local": application_is_local(share_dir, root) if version else False,
+        "agent": VERSION,
+        "controller": read_text_value(devicetree + "/platform"),
+        "hardware": read_text_value(devicetree + "/hardware"),
+        "os": os_codename(os_release),
+        "ip": ip_reader(),
+        "modules": read_modules(modules_file),
+        "ota": load_ota(ota_file),
+    }
+
+
+# ══ MQTT agents ═══════════════════════════════════════════════════════════════════════════════════
+
+def new_mqtt_client(client_id: str):
+    kwargs: Dict[str, Any] = {"client_id": client_id, "protocol": mqtt.MQTTv311,
+                              "clean_session": True}
+    if hasattr(mqtt, "CallbackAPIVersion"):  # paho 2 (trixie): keep the 1.x callback signatures
+        kwargs["callback_api_version"] = mqtt.CallbackAPIVersion.VERSION1
+    return mqtt.Client(**kwargs)
+
+
+def wait_published(info: Any, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if info.is_published():
+                return True
+        except (AttributeError, RuntimeError, ValueError):
+            return False
+        time.sleep(0.05)
+    return False
+
+
+class BaseAgent:
+    """MQTT connection, signals and the tunnel command, shared by both modes."""
+
+    mode = ""
+
+    def __init__(self, cfg: Config, client_id: str) -> None:
+        self.cfg = cfg
+        self.serial = cfg.serial
+        self.app_id = cfg.app_id
+        self.prefix = cfg.prefix
+        self.broker = cfg.broker
+        self.port = cfg.port
+        base = "%s/%s" % (cfg.prefix, cfg.serial)
+        self.cmd_topic = base + "/cmd/update"
+        self.status_topic = base + "/status/update"
+        self.cmd_tunnel_topic = base + "/cmd/tunnel"
+        self.status_tunnel_topic = base + "/status/tunnel"
+        self._busy = threading.Lock()
+        self._stop = threading.Event()
+        self._tunnel_timer: Optional[threading.Timer] = None
+        self._tunnel_deadline: Optional[float] = None
+
+        self.client = new_mqtt_client(client_id)
+        if cfg.username:
+            self.client.username_pw_set(cfg.username, cfg.password)
+        if cfg.tls:
+            self.client.tls_set_context(tls_context())
         self.client.reconnect_delay_set(min_delay=5, max_delay=60)
-        self.client.on_connect = self._on_connect
-        self.client.on_disconnect = self._on_disconnect
-        self.client.on_message = self._on_message
+        self.client.on_connect = self._safe(self._on_connect)
+        self.client.on_disconnect = self._safe(self._on_disconnect)
+        self.client.on_message = self._safe(self._on_message)
 
-    def _on_connect(self, client, _ud, _flags, rc):
-        if rc == 0:
-            log.info("Verbonden met broker %s:%d", self.broker, self.port)
-            client.subscribe([(self.cmd_topic, 1), (self.cmd_tunnel_topic, 1)])
-            log.info("Gesubscribed op: %s en %s", self.cmd_topic, self.cmd_tunnel_topic)
-            state = read_app_state()
-            if state.get("version"):
-                pub = json.dumps({
-                    "status": "running",
-                    "version": state["version"],
-                    "app_id": state.get("app_id", self.app_id),
-                    "agent_version": VERSION,
-                })
-                client.publish(self.status_topic, pub, qos=1, retain=True)
-                log.info("Geinstalleerde versie gepubliceerd: %s", state["version"])
-            self._sync_tunnel_state(client)
-        else:
-            log.error("Verbinding geweigerd door broker (rc=%d)", rc)
+    @staticmethod
+    def _safe(callback: Callable[..., Any]) -> Callable[..., Any]:
+        """A callback that raises would stop paho's network thread: the agent would go deaf."""
+        def wrapper(*args: Any) -> None:
+            try:
+                callback(*args)
+            except Exception:
+                log.exception("Error in MQTT callback %s", callback.__name__)
+        wrapper.__name__ = callback.__name__
+        return wrapper
 
-    def _on_disconnect(self, _client, _ud, rc):
+    def _on_connect(self, client, _ud, _flags, rc) -> None:
+        raise NotImplementedError
+
+    def _on_disconnect(self, _client, _ud, rc) -> None:
         if rc != 0:
             log.warning("Onverwacht verbroken (rc=%d) — herverbinden...", rc)
 
-    def _on_message(self, client, _ud, msg):
-        if msg.topic == self.cmd_tunnel_topic:
-            self._handle_tunnel(client, msg)
-        else:
-            self._handle_update(client, msg)
+    def _on_message(self, client, _ud, msg) -> None:
+        raise NotImplementedError
 
+    # ── Tunnel (cloudflared), as go-deploy 1.4 ──
     def _stop_cloudflared(self) -> None:
         """Stop cloudflared zo snel mogelijk: kort wachten op graceful exit, anders SIGKILL."""
         try:
-            subprocess.run(
-                ["systemctl", "stop", "cloudflared"],
-                capture_output=True,
-                timeout=2,
-            )
+            subprocess.run(["systemctl", "stop", "cloudflared"], capture_output=True, timeout=2)
         except subprocess.TimeoutExpired:
             log.warning("systemctl stop timeout — cloudflared SIGKILL")
-            subprocess.run(
-                ["systemctl", "kill", "-s", "SIGKILL", "cloudflared"],
-                capture_output=True,
-            )
-            subprocess.run(
-                ["systemctl", "stop", "cloudflared"],
-                capture_output=True,
-                timeout=5,
-            )
+            try:
+                subprocess.run(["systemctl", "kill", "-s", "SIGKILL", "cloudflared"],
+                               capture_output=True, timeout=5)
+                subprocess.run(["systemctl", "stop", "cloudflared"], capture_output=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                log.error("Stop cloudflared mislukt: %s", exc)
         except Exception as exc:
             log.error("Stop cloudflared mislukt: %s", exc)
 
@@ -355,11 +1332,10 @@ class Agent:
         self._tunnel_deadline = None
 
     def _arm_tunnel_timer(self, client, duration: int) -> None:
-        def stop_tunnel():
+        def stop_tunnel() -> None:
             log.info("Tunnel timeout — cloudflared stoppen")
             self._stop_cloudflared()
-            client.publish(self.status_tunnel_topic,
-                json.dumps({"status": "stopped"}), qos=1)
+            client.publish(self.status_tunnel_topic, json.dumps({"status": "stopped"}), qos=1)
             self._tunnel_timer = None
             self._tunnel_deadline = None
 
@@ -371,34 +1347,52 @@ class Agent:
     def _sync_tunnel_state(self, client) -> None:
         """Meld de echte tunnelstatus na (her)verbinden.
 
-        Een stopopdracht tijdens een verbindingsbreuk gaat verloren (geen retain,
-        clean_session), terwijl de Worker de knop dan al heeft uitgezet. Deze melding
-        trekt de dashboardstatus weer gelijk met wat er op de controller draait.
+        Een stopopdracht tijdens een verbindingsbreuk gaat verloren (geen retain, clean_session),
+        terwijl de Worker de knop dan al heeft uitgezet. Deze melding trekt de status weer gelijk.
         """
-        active = subprocess.run(
-            ["systemctl", "is-active", "--quiet", "cloudflared"],
-            capture_output=True,
-        ).returncode == 0
+        try:
+            active = subprocess.run(["systemctl", "is-active", "--quiet", "cloudflared"],
+                                    capture_output=True, timeout=5).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            active = False
         if not active:
             self._cancel_tunnel_timer()
-            client.publish(self.status_tunnel_topic,
-                json.dumps({"status": "stopped"}), qos=1)
+            client.publish(self.status_tunnel_topic, json.dumps({"status": "stopped"}), qos=1)
             return
         if self._tunnel_timer is None:
             log.warning("cloudflared draait zonder timer — stopt over %d seconden",
                         TUNNEL_DEFAULT_DURATION)
             self._arm_tunnel_timer(client, TUNNEL_DEFAULT_DURATION)
-        remaining = max(1, int(self._tunnel_deadline - time.monotonic()))
+        remaining = max(1, int((self._tunnel_deadline or time.monotonic()) - time.monotonic()))
         client.publish(self.status_tunnel_topic,
-            json.dumps({"status": "active", "duration": remaining}), qos=1)
+                       json.dumps({"status": "active", "duration": remaining}), qos=1)
 
-    def _handle_tunnel(self, client, msg):
+    def _handle_tunnel(self, client, msg) -> None:
         try:
             payload = json.loads(msg.payload.decode("utf-8"))
         except Exception as exc:
             log.error("Kan tunnel payload niet parsen: %s", exc)
             return
-        duration = int(payload.get("duration", 3600))
+        if not isinstance(payload, dict):
+            log.error("Tunnel payload is geen object — genegeerd")
+            return
+        raw = payload.get("duration")
+        try:
+            if raw is None:
+                duration = TUNNEL_DEFAULT_DURATION
+            elif isinstance(raw, bool):
+                raise ValueError
+            else:
+                duration = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            log.error("Tunnel duration %s is geen getal — genegeerd", printable(raw))
+            return
+        if duration < 0:
+            log.error("Tunnel duration %d is negatief — genegeerd", duration)
+            return
+        if duration > TUNNEL_MAX_DURATION:
+            log.warning("Tunnel duration %d s ingekort tot %d s", duration, TUNNEL_MAX_DURATION)
+            duration = TUNNEL_MAX_DURATION
         log.info("Tunnel opdracht ontvangen — %d seconden", duration)
 
         self._cancel_tunnel_timer()
@@ -406,84 +1400,420 @@ class Agent:
         if duration == 0:
             log.info("Stop commando ontvangen — cloudflared stoppen")
             self._stop_cloudflared()
-            client.publish(self.status_tunnel_topic,
-                json.dumps({"status": "stopped"}), qos=1)
+            client.publish(self.status_tunnel_topic, json.dumps({"status": "stopped"}), qos=1)
             return
 
-        result = subprocess.run(["systemctl", "start", "cloudflared"], capture_output=True)
-        if result.returncode != 0:
-            log.error("cloudflared starten mislukt: %s", result.stderr.decode())
+        try:
+            result = subprocess.run(["systemctl", "start", "cloudflared"], capture_output=True,
+                                    timeout=30)
+            started, error = result.returncode == 0, result.stderr.decode("utf-8", "replace")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            started, error = False, str(exc)
+        if not started:
+            log.error("cloudflared starten mislukt: %s", tail(error, 500))
             # Restart=on-failure blijft anders herstarten: tunnel actief, knop uit, geen timer.
             self._stop_cloudflared()
             client.publish(self.status_tunnel_topic,
-                json.dumps({"status": "error", "error": "start failed"}), qos=1)
+                           json.dumps({"status": "error", "error": "start failed"}), qos=1)
             return
 
         log.info("cloudflared gestart, stopt over %d seconden", duration)
         client.publish(self.status_tunnel_topic,
-            json.dumps({"status": "active", "duration": duration}), qos=1)
+                       json.dumps({"status": "active", "duration": duration}), qos=1)
         self._arm_tunnel_timer(client, duration)
 
-    def _handle_update(self, client, msg):
-        if self._busy:
-            log.warning("Update al bezig — inkomend bericht genegeerd")
-            return
-        self._busy = True
+    # ── Run ──
+    def _before_connect(self) -> None:
+        pass
+
+    def _main_loop(self) -> None:
+        while not self._stop.wait(1.0):
+            pass
+
+    def _shutdown(self) -> None:
         try:
-            payload = json.loads(msg.payload.decode("utf-8"))
-        except Exception as exc:
-            log.error("Kan MQTT payload niet parsen: %s", exc)
-            self._busy = False
-            return
-
-        version = payload.get("version", "onbekend")
-        log.info("Update opdracht ontvangen — versie=%s app_id=%s", version, self.app_id)
-
-        ok, error = install_update(payload)
-
-        status_payload = json.dumps({
-            "status": "success" if ok else "failed",
-            "version": version,
-            "app_id": self.app_id,
-            "agent_version": VERSION,
-            **({"error": error} if error else {}),
-        })
-        client.publish(self.status_topic, status_payload, qos=1, retain=True)
-
-        if ok:
-            write_app_state(version, self.app_id)
-            log.info("Update geslaagd — versie %s geinstalleerd", version)
-        else:
-            log.error("Update mislukt — %s", error)
-
-        self._busy = False
-
-    def run(self):
-        log.info(
-            "go-deploy v%s gestart — serial=%s app_id=%s broker=%s:%d",
-            VERSION, self.serial, self.app_id, self.broker, self.port,
-        )
-
-        def _shutdown(sig, _frame):
-            log.info("Signaal %d ontvangen — afsluiten", sig)
-            self.client.loop_stop()
             self.client.disconnect()
-            sys.exit(0)
+        except Exception as exc:
+            log.warning("Disconnect: %s", exc)
+        self.client.loop_stop()
 
-        signal.signal(signal.SIGTERM, _shutdown)
-        signal.signal(signal.SIGINT, _shutdown)
+    def stop(self) -> None:
+        self._stop.set()
 
+    def run(self) -> None:
+        log.info("go-deploy v%s gestart (%s mode) — serial=%s app_id=%s broker=%s:%d tls=%s",
+                 VERSION, self.mode, self.serial, self.app_id, self.broker, self.port,
+                 "yes" if self.cfg.tls else "no")
+        if self.cfg.password and not self.cfg.tls:
+            log.warning("MQTT without TLS: the broker password travels in clear text")
+
+        def _signal(sig, _frame) -> None:
+            log.info("Signaal %d ontvangen — afsluiten", sig)
+            self.stop()
+
+        signal.signal(signal.SIGTERM, _signal)
+        signal.signal(signal.SIGINT, _signal)
+
+        self._before_connect()
         self.client.connect_async(self.broker, self.port, keepalive=60)
         self.client.loop_start()
+        try:
+            self._main_loop()
+        finally:
+            self._shutdown()
 
-        while True:
-            time.sleep(1)
+
+class LegacyAgent(BaseAgent):
+    """The Moduline dashboard (EMQX): protocol of go-deploy 1.4, no status/online."""
+
+    mode = "legacy"
+
+    def __init__(self, cfg: Config) -> None:
+        super().__init__(cfg, "go-deploy-%s" % cfg.serial)
+
+    def _on_connect(self, client, _ud, _flags, rc) -> None:
+        if rc != 0:
+            log.error("Verbinding geweigerd door broker (rc=%d)", rc)
+            return
+        log.info("Verbonden met broker %s:%d", self.broker, self.port)
+        client.subscribe([(self.cmd_topic, 1), (self.cmd_tunnel_topic, 1)])
+        log.info("Gesubscribed op: %s en %s", self.cmd_topic, self.cmd_tunnel_topic)
+        state = read_app_state()
+        if state.get("version"):
+            pub = legacy_status_json("running", state["version"], state.get("app_id", self.app_id))
+            client.publish(self.status_topic, pub, qos=1, retain=True)
+            log.info("Geinstalleerde versie gepubliceerd: %s", printable(state["version"]))
+        self._sync_tunnel_state(client)
+
+    def _on_message(self, client, _ud, msg) -> None:
+        if msg.topic == self.cmd_tunnel_topic:
+            self._handle_tunnel(client, msg)
+        elif msg.topic == self.cmd_topic:
+            self._handle_update(client, msg)
+
+    def _handle_update(self, client, msg) -> None:
+        if not self._busy.acquire(blocking=False):
+            log.warning("Update al bezig — inkomend bericht genegeerd")
+            return
+        try:
+            if len(msg.payload) > MAX_MESSAGE_BYTES:
+                raise ValueError("payload is %d bytes" % len(msg.payload))
+            payload = json.loads(msg.payload.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("payload is geen object")
+            start_thread(self._update_worker, (client, payload), "update")
+        except Exception as exc:
+            log.error("Kan MQTT payload niet parsen: %s", exc)
+            self._busy.release()
+
+    def _update_worker(self, client, payload: dict) -> None:
+        """In its own thread: a download must not stop paho from answering the broker's pings."""
+        try:
+            version = payload.get("version", "onbekend")
+            log.info("Update opdracht ontvangen — versie=%s app_id=%s", printable(version), self.app_id)
+            if not legacy_version_ok(version):
+                ok, error, version = False, "ongeldige versie in MQTT payload", "onbekend"
+            else:
+                try:
+                    ok, error = install_update(payload, self.cfg.download_hosts)
+                except Exception as exc:
+                    log.exception("Update mislukt door een onverwachte fout")
+                    ok, error = False, "interne fout: %s" % type(exc).__name__
+            client.publish(self.status_topic,
+                           legacy_status_json("success" if ok else "failed", version, self.app_id, error),
+                           qos=1, retain=True)
+            if ok:
+                write_app_state(version, self.app_id)
+                log.info("Update geslaagd — versie %s geinstalleerd", printable(version))
+            else:
+                log.error("Update mislukt — %s", error)
+        finally:
+            self._busy.release()
 
 
-def main():
-    cfg = load_config(CONFIG_PATH)
-    Agent(cfg).run()
+class FleetAgent(BaseAgent):
+    """The fleet of a GOcontroll Suite project (§2 of the interface)."""
+
+    mode = "fleet"
+
+    def __init__(self, cfg: Config, apt: Optional[Apt] = None) -> None:
+        super().__init__(cfg, cfg.serial)  # the broker has use_username_as_clientid
+        base = "%s/%s" % (cfg.prefix, cfg.serial)
+        self.online_topic = base + "/status/online"
+        self.cmd_ping_topic = base + "/cmd/ping"
+        self.apt = apt or Apt(cfg.apt_package, cfg.apt_list)
+        self._connected = threading.Event()
+        self._status_lock = threading.Lock()
+        self._status_requests: "queue.Queue[Tuple[Optional[str], Optional[dict]]]" = queue.Queue()
+        self._last_status: Optional[float] = None
+        self.client.will_set(self.online_topic, ONLINE_FALSE, qos=1, retain=True)
+
+    # ── Status ──
+    def build_status(self) -> Dict[str, Any]:
+        return build_status(self.app_id, self.cfg.apt_package, dpkg_status=DPKG_STATUS_FILE,
+                            share_dir=APP_SHARE_DIR, modules_file=MODULES_FILE,
+                            os_release=OS_RELEASE_FILE, devicetree=DEVICETREE_DIR, ota_file=OTA_FILE,
+                            ip_reader=read_ipv4)
+
+    def publish_status(self, req: Optional[str] = None, ota: Optional[dict] = None) -> bool:
+        """status/update, QoS 1, not retained (a retained one would be a replay to the Suite)."""
+        with self._status_lock:
+            if not self._connected.is_set():
+                return False
+            self._last_status = time.monotonic()
+            try:
+                status = self.build_status()
+            except Exception:
+                log.exception("Cannot build the status")
+                return False
+            if ota is not None:
+                status["ota"] = ota
+            if req:
+                status["req"] = req
+            self.client.publish(self.status_topic, json.dumps(status, separators=(",", ":")),
+                                qos=1, retain=False)
+            return True
+
+    def _set_ota(self, state: str, version: Optional[str], req: Optional[str],
+                 install: Optional[str], reason: Optional[str] = None) -> None:
+        log.info("Update %s (req %s, %s): %s%s", version, req, install, state,
+                 " (%s)" % reason if reason else "")
+        try:
+            write_json_atomic(OTA_FILE, ota_record(state, version, req, install, reason))
+        except OSError as exc:
+            log.error("Cannot write %s: %s", OTA_FILE, exc)
+        self.publish_status()
+
+    def _reject(self, rejection: Rejection) -> None:
+        """Answer a refused cmd/update. It is kept as the last update unless one is under way or
+        pending: then the next status shows that one again."""
+        record = ota_record("rejected", rejection.version, rejection.req, rejection.install,
+                            rejection.reason)
+        log.warning("cmd/update rejected (%s): version=%s req=%s", rejection.reason,
+                    rejection.version, rejection.req)
+        if rejection.reason != "busy" and not self._busy.locked() and not os.path.exists(PENDING_FILE):
+            try:
+                write_json_atomic(OTA_FILE, record)
+            except OSError as exc:
+                log.error("Cannot write %s: %s", OTA_FILE, exc)
+        self._status_requests.put((None, record))
+
+    # ── MQTT ──
+    def _on_connect(self, client, _ud, _flags, rc) -> None:
+        if rc != 0:
+            log.error("Broker refused the connection (rc=%d)", rc)
+            return
+        log.info("Connected to %s:%d", self.broker, self.port)
+        client.publish(self.online_topic, ONLINE_TRUE, qos=1, retain=True)
+        client.subscribe([(self.cmd_topic, 1), (self.cmd_ping_topic, 1), (self.cmd_tunnel_topic, 1)])
+        self._connected.set()
+        self._status_requests.put((None, None))
+        self._sync_tunnel_state(client)
+
+    def _on_disconnect(self, client, ud, rc) -> None:
+        self._connected.clear()
+        super()._on_disconnect(client, ud, rc)
+
+    def _on_message(self, client, _ud, msg) -> None:
+        if len(msg.payload) > MAX_MESSAGE_BYTES:
+            log.warning("Message on %s of %d bytes ignored", msg.topic, len(msg.payload))
+            return
+        if msg.topic == self.cmd_topic:
+            if getattr(msg, "retain", False):
+                log.warning("Retained cmd/update ignored: a command is never replayed")
+                return
+            self._handle_update(msg.payload)
+        elif msg.topic == self.cmd_ping_topic:
+            self._status_requests.put((parse_ping(msg.payload), None))
+        elif msg.topic == self.cmd_tunnel_topic:
+            self._handle_tunnel(client, msg)
+
+    def _handle_update(self, raw: bytes) -> None:
+        try:
+            cmd = parse_update_command(raw, self.cfg.apt_package)
+        except Rejection as rejection:
+            self._reject(rejection)
+            return
+        if not self._busy.acquire(blocking=False):
+            self._reject(Rejection("busy", cmd["version"], cmd["req"], cmd["install"]))
+            return
+        try:
+            start_thread(self._update_worker, (cmd,), "update")
+        except Exception:
+            self._busy.release()
+            raise
+
+    # ── Updates ──
+    def _compare(self, version: str, installed: Optional[str]) -> int:
+        """version against what is installed (1 when nothing is, or they cannot be compared)."""
+        if installed is None:
+            return 1
+        try:
+            return compare_versions(version, installed)
+        except ValueError as exc:
+            log.warning("Cannot compare %s with the installed %s: %s", version,
+                        printable(installed), exc)
+            return 1
+
+    def _update_worker(self, cmd: Dict[str, str]) -> None:
+        try:
+            self.do_update(cmd)
+        except Exception:
+            log.exception("Update %s stopped by an unexpected error", cmd["version"])
+            self._set_ota("failed", cmd["version"], cmd["req"], cmd["install"], "install")
+        finally:
+            self._busy.release()
+
+    def do_update(self, cmd: Dict[str, str]) -> None:
+        """One cmd/update (the caller holds the busy lock). Runs nothing the command names."""
+        version, req, install = cmd["version"], cmd["req"], cmd["install"]
+        installed = dpkg_installed_version(self.cfg.apt_package, DPKG_STATUS_FILE)
+        order = self._compare(version, installed)
+        if install == "boot" and order < 0:
+            self._set_ota("rejected", version, req, install, "downgrade")
+            return
+        if os.path.exists(PENDING_FILE):
+            log.info("A pending update is replaced by %s (req %s)", version, req)
+            remove_file(PENDING_FILE)
+        self._set_ota("downloading", version, req, install)
+        reason = self.apt.update()
+        if reason:
+            self._set_ota("failed", version, req, install, reason)
+            return
+        allow_downgrades = install == "now" and order < 0
+        reinstall = order == 0  # the same version again puts the package's files back
+        if not self.apt.download(version, allow_downgrades, reinstall):
+            self._set_ota("failed", version, req, install, "download")
+            return
+        if install == "boot":
+            try:
+                write_json_atomic(PENDING_FILE, {"version": version, "req": req})
+            except OSError as exc:
+                log.error("Cannot write %s: %s", PENDING_FILE, exc)
+                self._set_ota("failed", version, req, install, "download")
+                return
+            self._set_ota("pending", version, req, install)
+            return
+        self._install(version, req, install, installed, allow_downgrades, reinstall, False)
+
+    def _install(self, version: str, req: str, install: str, previous: Optional[str],
+                 allow_downgrades: bool, reinstall: bool, no_download: bool) -> bool:
+        package = self.cfg.apt_package
+        self._set_ota("flashing", version, req, install)
+        ok, output = self.apt.install(version, allow_downgrades=allow_downgrades,
+                                      no_download=no_download, reinstall=reinstall)
+        now = dpkg_installed_version(package, DPKG_STATUS_FILE)
+        if ok and now is not None and self._compare(version, now) == 0:
+            if output.strip():
+                log.info("apt-get:\n%s", tail(output))
+            self._set_ota("done", version, req, install)
+            return True
+        log.error("Installing %s %s failed:\n%s", package, version, tail(output))
+        self._set_ota("failed", version, req, install, "install")
+        self._roll_back(previous)
+        self.publish_status()
+        return False
+
+    def _roll_back(self, previous: Optional[str]) -> None:
+        """Try once to put the version back that was installed before, from the apt cache."""
+        package = self.cfg.apt_package
+        if previous is None:
+            log.warning("No version of %s was installed before: nothing to put back", package)
+            return
+        state, current = dpkg_package_state(package, DPKG_STATUS_FILE)
+        if state in INSTALLED_STATES and current == previous:
+            log.info("%s %s is still installed: nothing to put back", package, previous)
+            return
+        log.warning("Rolling back: putting %s %s back from the apt cache", package, previous)
+        ok, output = self.apt.install(previous, allow_downgrades=True, no_download=True,
+                                      reinstall=current == previous)
+        if ok:
+            log.warning("Rolled back to %s %s", package, previous)
+        else:
+            log.error("Rollback to %s %s failed:\n%s", package, previous, tail(output))
+
+    def install_pending(self, wait: float = PENDING_WAIT) -> None:
+        """At the start: install what `install: boot` downloaded, from the cache, then forget it.
+
+        The caller holds the busy lock: a cmd/update that comes meanwhile is rejected as busy.
+        """
+        try:
+            pending = load_pending(PENDING_FILE)
+            if pending is None:
+                log.warning("%s is not a pending update: removed", PENDING_FILE)
+                return
+            if not self._connected.wait(wait):
+                log.info("No broker after %d s: installing the pending update anyway", wait)
+            if self._stop.is_set():
+                return
+            version, req = pending["version"], pending["req"]
+            installed = dpkg_installed_version(self.cfg.apt_package, DPKG_STATUS_FILE)
+            order = self._compare(version, installed)
+            if order < 0:
+                self._set_ota("rejected", version, req, "boot", "downgrade")
+                return
+            log.info("Installing the pending update %s (req %s)", version, req)
+            self._install(version, req, "boot", installed, False, order == 0, True)
+        except Exception:
+            log.exception("Pending update stopped by an unexpected error")
+        finally:
+            if not self._stop.is_set():
+                remove_file(PENDING_FILE)
+
+    def _pending_worker(self) -> None:
+        try:
+            self.install_pending()
+        finally:
+            self._busy.release()
+
+    # ── Run ──
+    def _before_connect(self) -> None:
+        if os.path.exists(PENDING_FILE):
+            self._busy.acquire()  # before the broker connection can deliver a cmd/update
+            try:
+                start_thread(self._pending_worker, (), "pending")
+            except Exception:
+                self._busy.release()
+                raise
+
+    def _main_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                req, ota = self._status_requests.get(timeout=1.0)
+            except queue.Empty:
+                if self._connected.is_set() and (
+                        self._last_status is None
+                        or time.monotonic() - self._last_status >= STATUS_INTERVAL):
+                    self.publish_status()
+                continue
+            self.publish_status(req=req, ota=ota)
+
+    def _shutdown(self) -> None:
+        try:
+            if self._connected.is_set():
+                info = self.client.publish(self.online_topic, ONLINE_FALSE, qos=1, retain=True)
+                wait_published(info, 2.0)
+            self.client.disconnect()
+        except Exception as exc:
+            log.warning("Disconnect: %s", exc)
+        self.client.loop_stop()
+
+
+# ══ Main ══════════════════════════════════════════════════════════════════════════════════════════
+
+def main() -> int:
+    try:
+        cfg = load_config(CONFIG_PATH)
+    except ConfigError as exc:
+        log.error("%s — not starting", exc)
+        return 1
+    if mqtt is None:
+        log.error("python3-paho-mqtt is not installed — not starting")
+        return 1
+    agent: BaseAgent = FleetAgent(cfg) if cfg.mode == "fleet" else LegacyAgent(cfg)
+    agent.run()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

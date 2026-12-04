@@ -1,0 +1,2 @@
+# The script runs on Linux: a CRLF after the shebang breaks it. Keep everything LF.
+* text=auto eol=lf

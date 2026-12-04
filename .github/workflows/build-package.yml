@@ -17,6 +17,25 @@ jobs:
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
 
+      # The tag and VERSION in the script (what the agent reports) must be the same.
+      - name: Check version against the script
+        run: |
+          set -euo pipefail
+          SCRIPT_VERSION=$(sed -n 's/^VERSION = "\([^"]*\)"$/\1/p' go-deploy)
+          if [ "${SCRIPT_VERSION}" != "${{ steps.version.outputs.version }}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match VERSION \"${SCRIPT_VERSION}\" in go-deploy" >&2
+            exit 1
+          fi
+          if head -n 1 go-deploy | grep -q $'\r'; then
+            echo "go-deploy has CRLF line endings" >&2
+            exit 1
+          fi
+
+      - name: Tests
+        run: |
+          python3 -m py_compile go-deploy gocontroll-mqtt-bridge.py
+          python3 -m unittest discover -s tests -v
+
       - name: Install build dependencies
         run: sudo apt-get install -y dpkg-dev
 
@@ -57,9 +76,10 @@ jobs:
           Priority: optional
           Homepage: https://gocontroll.com
           Description: GOcontroll remote update agent
-           MQTT-driven agent that subscribes to update commands, downloads
-           firmware from signed URLs, verifies checksums and runs
-           post-install scripts on GOcontroll controllers.
+           MQTT-driven update agent for GOcontroll Moduline Linux controllers.
+           Legacy mode: the Moduline dashboard's tarball (https, SHA-256
+           required). Fleet mode: the application of a GOcontroll Suite
+           project from its signed apt repository, over TLS MQTT.
           CONTROL
 
           # --- DEBIAN/conffiles ---------------------------------------------------
@@ -73,6 +93,10 @@ jobs:
           set -e
           case "$1" in
               configure)
+                  # The config holds the broker password: root only.
+                  if [ -f /etc/go-deploy/go-deploy.conf ]; then
+                      chmod 600 /etc/go-deploy/go-deploy.conf || true
+                  fi
                   systemctl daemon-reload
                   # Alleen bij een eerste installatie ($2, de vorige
                   # geconfigureerde versie, is leeg) aanzetten en starten. Bij
