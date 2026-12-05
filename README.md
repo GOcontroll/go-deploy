@@ -56,8 +56,9 @@ What changed in 1.5.0 (hardening, the protocol is the same):
 
 ### Fleet mode
 
-go-upload-server (1.3.0, `POST /fleet`) writes the config, the apt source, its key, its login and its pin when the
-Suite adds the controller to a project's fleet, then restarts go-deploy:
+go-upload-server (1.3.0, `POST /fleet`) writes the config, the apt source, its key and its pin when the Suite adds the
+controller to a project's fleet (the repository is public since Suite 0.74.0: the Suite gives no apt login), then
+restarts go-deploy:
 
 ```ini
 [mqtt]
@@ -100,7 +101,9 @@ A failed install (since 1.6.0) also has `"detail"` in `ota`: what installing sai
 
 - `version`: the installed `gocontroll-application` (dpkg `install ok installed`, or `hold ok installed`), else null.
 - `local`: a file of `files.list` differs from the package's copy in `/usr/share/gocontroll-application/files/`
-  (the application was put there another way, e.g. Flash).
+  (the application was put there another way, e.g. Flash). Only a release of Suite contract 17 to 19 has `files.list`:
+  since contract 20 (Suite 0.76.0) a release is an install script and its folder, which go-deploy cannot compare, so
+  `local` is then `false`.
 - `controller`, `hardware`: `/sys/firmware/devicetree/base/{platform,hardware}`. `os`: `VERSION_CODENAME`.
   `ip`: the first global IPv4 address (`ip -j addr`), Ethernet, then Wi-Fi, then 4G, then the rest.
 - `modules`: from `/lib/firmware/gocontroll/modules.json` (go-modules); `go-modules scan` is never run.
