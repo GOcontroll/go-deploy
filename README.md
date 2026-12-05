@@ -89,12 +89,14 @@ status as a replay). On connect, after every change of the update state, on `cmd
 copied in as `"req"`) and every 15 minutes:
 
 ```json
-{ "platform": "linux", "app_id": "GS-QNE46V94", "version": "1.2.3", "local": false, "agent": "1.5.0",
+{ "platform": "linux", "app_id": "GS-QNE46V94", "version": "1.2.3", "local": false, "agent": "1.6.0",
   "controller": "Moduline L4", "hardware": "Moduline Mini V1.11", "os": "trixie", "ip": "192.168.1.13",
   "modules": [ { "slot": 1, "article": "20200206", "sw": "2.2.0" }, { "slot": 2, "article": null, "sw": null } ],
   "ota": { "target": "application", "state": "done", "version": "1.2.3", "req": "m-0123456789abcdef",
            "install": "now", "reason": null } }
 ```
+
+A failed install (since 1.6.0) also has `"detail"` in `ota`: what installing said (see step 6 below).
 
 - `version`: the installed `gocontroll-application` (dpkg `install ok installed`, or `hold ok installed`), else null.
 - `local`: a file of `files.list` differs from the package's copy in `/usr/share/gocontroll-application/files/`
@@ -104,7 +106,8 @@ copied in as `"req"`) and every 15 minutes:
 - `modules`: from `/lib/firmware/gocontroll/modules.json` (go-modules); `go-modules scan` is never run.
 - `ota`: the last update this agent handled (`/var/lib/go-deploy/ota.json`), null before the first. States
   `downloading`, `pending`, `flashing`, `done`, `failed`, `rejected`; reasons `busy`, `invalid`, `package`,
-  `download`, `signature`, `install`, `downgrade`.
+  `download`, `signature`, `install`, `downgrade`. `detail` (since 1.6.0, only with `failed`/`install`): the end of
+  what installing said, as plain text.
 
 **Update** `gocontroll/<serial>/cmd/update`:
 
@@ -129,7 +132,11 @@ copied in as `"req"`) and every 15 minutes:
 6. `now`: `flashing`, `DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confdef -o
    Dpkg::Options::=--force-confold --no-remove [--allow-downgrades] install gocontroll-application=<v>`.
    On failure: `failed`/`install`, and one attempt to put the previous version back the same way from the cache
-   (`--no-download --allow-downgrades`), with the outcome in the journal. The same version as installed is
+   (`--no-download --allow-downgrades`), with the outcome in the journal. Since 1.6.0 the failure carries `detail`:
+   the last 20 lines of apt's output without its progress (`Reading package lists…`, `Unpacking …`, …), at most
+   1000 characters and starting at a whole line, control characters as `?`. That is the output of the release's
+   install script (the postinst of a Suite release shows it, and keeps it in
+   `/var/log/gocontroll-application/install-<version>.log`) and dpkg's error, so the fleet in the Suite says why. The same version as installed is
    installed with `--reinstall` (puts the package's files back after a Flash).
 7. `done`, and a status.
 

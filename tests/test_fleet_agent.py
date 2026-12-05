@@ -144,7 +144,7 @@ class ConnectionTests(FleetTestCase):
         self.assertEqual((topic, qos, retain), (BASE + "/status/update", 1, False))
         status = json.loads(payload)
         self.assertEqual((status["platform"], status["app_id"], status["version"], status["agent"], status["ip"]),
-                         ("linux", "GS-QNE46V94", "1.0.0", "1.5.0", "192.168.1.13"))
+                         ("linux", "GS-QNE46V94", "1.0.0", "1.6.0", "192.168.1.13"))
         self.assertIsNone(status["ota"])
         self.assertNotIn("req", status)
 
@@ -239,6 +239,9 @@ class UpdateTests(FleetTestCase):
         self.assertEqual(self.apt.calls[-1], ("install", "1.0.0", True, True, False))
         self.assertEqual(self.statuses()[-1]["version"], "1.0.0")
         self.assertEqual(self.saved_ota()["reason"], "install")
+        # What installing said goes with it to the fleet (1.6.0), and stays after the rollback.
+        self.assertEqual(self.saved_ota()["detail"], "dpkg: error processing package gocontroll-application (--configure)")
+        self.assertEqual(self.statuses()[-1]["ota"]["detail"], "dpkg: error processing package gocontroll-application (--configure)")
 
     def test_install_failure_with_the_old_version_still_there(self):
         self.apt.install_results = [False]

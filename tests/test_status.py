@@ -198,6 +198,44 @@ class OtaAndStatusTests(TempDirTest):
         self.assertIsNone(gd.load_ota(self.write("o2.json", "[]")))
         self.assertIsNone(gd.load_ota(self.write("o3.json", "{broken")))
         self.assertIsNone(gd.load_ota(self.write("o4.json", '{"state": "failed", "reason": "x"}'))["reason"])
+        self.assertNotIn("detail", gd.load_ota(self.write("o5.json", '{"state": "failed", "detail": 5}')))
+        self.assertEqual(len(gd.load_ota(self.write("o6.json", json.dumps({"state": "failed", "detail": "x" * 5000})))["detail"]), 1000)
+
+    def test_ota_detail(self):
+        path = os.path.join(self.dir, "state", "ota.json")
+        gd.write_json_atomic(path, gd.ota_record("failed", "1.2.3", "m-1", "now", "install", "install.sh of 1.2.3 failed (exit 1)"))
+        self.assertEqual(gd.load_ota(path)["detail"], "install.sh of 1.2.3 failed (exit 1)")
+        self.assertNotIn("detail", gd.ota_record("done", "1.2.3", "m-1", "now"))
+
+    def test_install_detail(self):
+        output = "\n".join([
+            "Reading package lists...", "Building dependency tree...", "Reading state information...",
+            "Get:1 https://deploy.gocontroll.tech/GS-X/apt fleet/main arm64 gocontroll-application arm64 1.2.3 [2 kB]",
+            "(Reading database ... 33100 files and directories currently installed.)",
+            "Preparing to unpack .../gocontroll-application_1.2.3_arm64.deb ...",
+            "Unpacking gocontroll-application (1.2.3) over (1.2.2) ...",
+            "Setting up gocontroll-application (1.2.3) ...",
+            "step one\x1b[31m",
+            "install.sh of 1.2.3 failed (exit 1)",
+            "dpkg: error processing package gocontroll-application (--configure):",
+            " installed gocontroll-application package post-installation script subprocess returned error exit status 1",
+            "E: Sub-process /usr/bin/dpkg returned an error code (1)",
+        ])
+        self.assertEqual(gd.install_detail(output), "\n".join([
+            "Setting up gocontroll-application (1.2.3) ...",
+            "step one?[31m",
+            "install.sh of 1.2.3 failed (exit 1)",
+            "dpkg: error processing package gocontroll-application (--configure):",
+            " installed gocontroll-application package post-installation script subprocess returned error exit status 1",
+            "E: Sub-process /usr/bin/dpkg returned an error code (1)",
+        ]))
+        many = "\n".join("line %d %s" % (n, "x" * 80) for n in range(40))
+        detail = gd.install_detail(many)
+        self.assertLessEqual(len(detail), 1000)
+        self.assertTrue(detail.startswith("line ") and detail.endswith("line 39 " + "x" * 80))
+        self.assertEqual(len(detail.split("\n")), 11)  # whole lines only: twenty would be more than 1 kB
+        self.assertEqual(len(gd.install_detail("y" * 3000)), 1000)
+        self.assertIsNone(gd.install_detail("Reading package lists...\n\n"))
 
     def test_pending(self):
         self.assertEqual(gd.load_pending(self.write("p.json", '{"version": "1.2.3", "req": "a-1"}')),
@@ -228,7 +266,7 @@ class OtaAndStatusTests(TempDirTest):
                                         "hardware", "os", "ip", "modules", "ota"])
         self.assertEqual(status, {
             "platform": "linux", "app_id": "GS-QNE46V94", "version": "1.2.3", "local": False,
-            "agent": "1.5.0", "controller": "Moduline L4", "hardware": "Moduline IV V3.06",
+            "agent": "1.6.0", "controller": "Moduline L4", "hardware": "Moduline IV V3.06",
             "os": "bookworm", "ip": "192.168.1.13",
             "modules": [{"slot": 1, "article": "20200206", "sw": "2.2.0"}],
             "ota": {"target": "application", "state": "done", "version": "1.2.3",

@@ -45,7 +45,7 @@ try:
 except ImportError:  # main() refuses to start without it; the tests stub it
     mqtt = None  # type: ignore[assignment]
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 # ── Files ─────────────────────────────────────────────────────────────────────────────────────────
 CONFIG_PATH = os.environ.get("GO_DEPLOY_CONFIG", "/etc/go-deploy/go-deploy.conf")
@@ -78,6 +78,8 @@ APT_LOCK_TIMEOUT = 120  # DPkg::Lock::Timeout: wait for another apt or dpkg inst
 APT_LOCK_RETRIES = 4
 APT_LOCK_WAIT = 15
 LOG_TAIL = 4000
+DETAIL_LINES = 20  # ota.detail: the end of what a failed install said, for the fleet (since 1.6.0)
+DETAIL_LIMIT = 1000
 
 # ── Validation (re.fullmatch everywhere: "$" would let a trailing newline through, \d any digit) ──
 RE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")  # serial and App ID, as POST /fleet
@@ -89,6 +91,10 @@ RE_DEB_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]{1,63}")
 RE_SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 RE_FILE_NAME = re.compile(r"[A-Za-z0-9._+-]{1,128}")
 RE_TOPIC_UNSAFE = re.compile(r"[+#\s\x00-\x1f\x7f]")
+# apt's and dpkg's own progress: nothing in it says why an install failed
+RE_APT_PROGRESS = re.compile(r"(Reading package lists|Building dependency tree|Reading state information|\(Reading database"
+                             r"|Preparing to unpack|Unpacking |Selecting previously unselected|Need to get|After this operation"
+                             r"|Get:[0-9]|Fetched |[0-9]+ upgraded, |WARNING: apt does not have a stable CLI)")
 
 OTA_STATES = ("downloading", "pending", "flashing", "done", "failed", "rejected")
 OTA_REASONS = ("busy", "invalid", "package", "download", "signature", "install", "downgrade")
@@ -333,6 +339,24 @@ def printable(value: Any, limit: int = 120) -> str:
     text = value if isinstance(value, str) else repr(value)
     text = "".join(c if 0x20 <= ord(c) < 0x7f or ord(c) >= 0xa0 else "?" for c in text)
     return text if len(text) <= limit else text[:limit] + "..."
+
+
+def install_detail(output: str) -> Optional[str]:
+    """What a failed install said, for the fleet (`ota.detail`, since 1.6.0): the end of apt's output without its
+    progress, so the output of the release's install script (its postinst shows it) and dpkg's error. At most
+    DETAIL_LINES lines and DETAIL_LIMIT characters, starting at a whole line; control characters become "?"."""
+    lines = []
+    for raw in output.splitlines():
+        line = "".join(c if c == "\t" or 0x20 <= ord(c) < 0x7f or ord(c) >= 0xa0 else "?" for c in raw).rstrip()
+        if line and not RE_APT_PROGRESS.match(line.lstrip()):
+            lines.append(line)
+    text = "\n".join(lines[-DETAIL_LINES:])
+    if len(text) > DETAIL_LIMIT:
+        text = text[-DETAIL_LIMIT:]
+        cut = text.find("\n")
+        if 0 <= cut < len(text) - 1:
+            text = text[cut + 1:]
+    return text or None
 
 
 def tail(text: str, limit: int = LOG_TAIL) -> str:
@@ -1187,18 +1211,24 @@ def application_is_local(share_dir: str, root: str = "") -> bool:
 
 
 def ota_record(state: str, version: Optional[str], req: Optional[str], install: Optional[str],
-               reason: Optional[str] = None) -> Dict[str, Any]:
-    return {"target": "application", "state": state, "version": version, "req": req,
-            "install": install, "reason": reason}
+               reason: Optional[str] = None, detail: Optional[str] = None) -> Dict[str, Any]:
+    """The last update, as ota.json keeps it and the status sends it. `detail` (since 1.6.0) only when there is one:
+    what a failed install said (install_detail)."""
+    record = {"target": "application", "state": state, "version": version, "req": req,
+              "install": install, "reason": reason}
+    if detail:
+        record["detail"] = detail
+    return record
 
 
 def load_ota(path: str) -> Optional[Dict[str, Any]]:
     data = read_json(path)
     if not isinstance(data, dict) or data.get("state") not in OTA_STATES:
         return None
-    reason = data.get("reason")
+    reason, detail = data.get("reason"), data.get("detail")
     return ota_record(data["state"], data.get("version"), data.get("req"), data.get("install"),
-                      reason if reason in OTA_REASONS else None)
+                      reason if reason in OTA_REASONS else None,
+                      detail[-DETAIL_LIMIT:] if isinstance(detail, str) else None)
 
 
 def load_pending(path: str) -> Optional[Dict[str, str]]:
@@ -1575,11 +1605,11 @@ class FleetAgent(BaseAgent):
             return True
 
     def _set_ota(self, state: str, version: Optional[str], req: Optional[str],
-                 install: Optional[str], reason: Optional[str] = None) -> None:
+                 install: Optional[str], reason: Optional[str] = None, detail: Optional[str] = None) -> None:
         log.info("Update %s (req %s, %s): %s%s", version, req, install, state,
                  " (%s)" % reason if reason else "")
         try:
-            write_json_atomic(OTA_FILE, ota_record(state, version, req, install, reason))
+            write_json_atomic(OTA_FILE, ota_record(state, version, req, install, reason, detail))
         except OSError as exc:
             log.error("Cannot write %s: %s", OTA_FILE, exc)
         self.publish_status()
@@ -1709,7 +1739,7 @@ class FleetAgent(BaseAgent):
             self._set_ota("done", version, req, install)
             return True
         log.error("Installing %s %s failed:\n%s", package, version, tail(output))
-        self._set_ota("failed", version, req, install, "install")
+        self._set_ota("failed", version, req, install, "install", install_detail(output))
         self._roll_back(previous)
         self.publish_status()
         return False
