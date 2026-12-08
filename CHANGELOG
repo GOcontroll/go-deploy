@@ -1,3 +1,16 @@
+v1.8.0
+POST /fleet takes three optional blocks, listed in server.enrolment.blocks of GET /info: services, credentials, variables. An enrolment without them is as in 1.7.0
+services {upload_server, ssh, web_ui, node_red: true|false}, all four: systemctl enable --now / disable --now; a unit that is not installed is reported
+credentials {username, password}: a Linux login with root rights through sudo (SSH, serial console), the passkey of go-web-ui, the login of Node-RED's editor
+With credentials the logins of the image are closed: the passwords of root and GOcontroll are locked and sshd gets PermitRootLogin no (keys of root stay in their file and no longer log in)
+The new login is made and checked (shadow hash, visudo -c, sudo -l, sshd -T) before root is closed; a failure before that puts everything back: 500 lockdown with step
+go-web-ui on a fleet controller serves HTTPS (ssl_gen=true) or is switched off (no openssl); a program whose password could not be set is switched off
+variables {NAME: "text"}: written once to /etc/gocontroll/config.json and /etc/gocontroll/parameters.js as go-web-ui writes them; an enrolment sent again overwrites them
+The answer of POST /fleet has "applied" per block that was sent: states and counts, never a password or a value
+New errors: 409 username, 500 lockdown, 500 variables (each with field and step)
+Nothing of the lock-down is taken over MQTT; a changed preset is applied by enrolling again with the proof
+An enrolment may take up to 300 s once its body is in; on a stop go-deploy waits up to 60 s for one that runs
+
 v1.7.0
 go-deploy takes the enrolment in a fleet itself, on a local endpoint of its own (TCP 8002); go-upload-server no longer does
 GET /info, POST /application/start and /stop: as go-upload-server 1.3.0; server.name is go-deploy, api 3, server.enrolment (v, blocks), fleet.mode, fleet.hasPassword, fleet.enrolment

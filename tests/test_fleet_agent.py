@@ -157,7 +157,7 @@ class ConnectionTests(FleetTestCase):
         self.assertEqual((topic, qos, retain), (BASE + "/status/update", 1, False))
         status = json.loads(payload)
         self.assertEqual((status["platform"], status["app_id"], status["version"], status["agent"], status["ip"]),
-                         ("linux", "GS-QNE46V94", "1.0.0", "1.7.0", "192.168.1.13"))
+                         ("linux", "GS-QNE46V94", "1.0.0", "1.8.0", "192.168.1.13"))
         self.assertIsNone(status["ota"])
         self.assertNotIn("req", status)
 

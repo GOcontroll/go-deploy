@@ -24,6 +24,7 @@ import base64
 import binascii
 import configparser
 import copy
+import errno
 import hashlib
 import hmac
 import http.server
@@ -57,7 +58,7 @@ try:
 except ImportError:  # main() refuses to start without it; the tests stub it
     mqtt = None  # type: ignore[assignment]
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 
 # ── Files ─────────────────────────────────────────────────────────────────────────────────────────
 CONFIG_PATH = os.environ.get("GO_DEPLOY_CONFIG", "/etc/go-deploy/go-deploy.conf")
@@ -78,6 +79,38 @@ APP_SHARE_DIR = "/usr/share/gocontroll-application"
 MODULES_FILE = "/lib/firmware/gocontroll/modules.json"
 OS_RELEASE_FILE = "/etc/os-release"
 DEVICETREE_DIR = "/sys/firmware/devicetree/base"
+
+# The lock-down of an enrolment (1.8.0): the services of a fleet controller, its login, its variables.
+LOCKDOWN_FILE = "/etc/go-deploy/lockdown.json"  # the login go-deploy made (its name only), 0600
+PASSWD_FILE = "/etc/passwd"
+SHADOW_FILE = "/etc/shadow"
+GROUP_FILE = "/etc/group"
+NOLOGIN_FILE = "/etc/nologin"  # while it is there only root logs in
+LOGIN_SHELL = "/bin/bash"
+SUDOERS_FILE = "/etc/sudoers.d/gocontroll-fleet"  # no "." in the name: sudo skips such a file
+SSHD_DROPIN = "/etc/ssh/sshd_config.d/00-gocontroll-fleet.conf"  # before the image's root.conf: sshd takes the first
+SSHD_RUN_DIR = "/run/sshd"  # sshd -t wants it, also when sshd never ran since the start
+ROOT_KEYS_FILE = "/root/.ssh/authorized_keys"
+WEBUI_CONF = "/etc/go_webui.conf"  # go-web-ui: pass_hash (SHA-256 of the passkey), ssl_gen
+NODERED_SETTINGS = "/root/.node-red/settings.js"  # where the image has Node-RED's settings (it runs as root)
+APP_CONFIG_FILE = "/etc/gocontroll/config.json"  # the application's configuration, as go-web-ui keeps it
+APP_PARAMS_FILE = "/etc/gocontroll/parameters.js"  # the environment variables of Node-RED, as go-web-ui keeps them
+LEGACY_APP_CONFIG = "/usr/moduline/application/config.json"  # the old places go-web-ui mirrors to
+LEGACY_APP_PARAMS = "/usr/moduline/application/parameters.js"
+LEGACY_SIMULINK_DIR = "/etc/go-simulink"
+# The logins every image leaves the factory with (SetupRootfs instbase.sh), both with a password
+# everybody knows: root, and GOcontroll, which is in the group sudo.
+DEFAULT_LOGINS = ("root", "GOcontroll")
+# A service of the block "services" and its unit on the image, in the order they are switched:
+# SSH last, so whoever watches over SSH sees the rest happen.
+SERVICES = (("upload_server", "go-upload-server.service"), ("node_red", "nodered.service"),
+            ("web_ui", "go-web-ui.service"), ("ssh", "ssh.service"))
+SSH_SOCKET_UNIT = "ssh.socket"  # where SSH is started by its socket, off means this one too
+NODERED_BCRYPT_COST = 8  # what Node-RED's own `node-red admin hash-pw` uses
+CRYPT_DATA_BYTES = 32768  # sizeof(struct crypt_data) of libxcrypt
+VARIABLES_MAX = 64
+VARIABLE_VALUE_MAX = 1024  # characters
+FOREIGN_FILE_MAX = 1024 * 1024  # a file of another program larger than this is not taken apart
 
 # ── Defaults and limits ───────────────────────────────────────────────────────────────────────────
 DEFAULT_DOWNLOAD_HOSTS = ("updates.gocontroll.tech",)
@@ -108,7 +141,10 @@ HTTP_HOST = "0.0.0.0"
 HTTP_PORT = 8002  # 8001 is go-upload-server, 8743 go-provision, 5000 go-web-ui, 1880 Node-RED
 HTTP_API = 3  # go-upload-server said 1 and 2; 3: the enrolment is here, under the owner proof
 ENROLMENT_VERSION = 1  # "v" of the body of POST /fleet
-ENROLMENT_BLOCKS = ("broker", "apt")  # the blocks of that body this go-deploy knows
+# The blocks of that body this go-deploy knows. broker and apt are required; services, credentials
+# and variables (1.8.0) are optional, and only an enrolment that carries one changes what it names.
+ENROLMENT_BLOCKS = ("broker", "apt", "services", "credentials", "variables")
+ENROLMENT_TIMEOUT = 300  # seconds an enrolment may take once its body is in (the lock-down runs commands)
 HTTP_ORIGINS = ("https://suite.gocontroll.tools", "https://suite.gocontroll.com")
 HTTP_MAX_BODY = 64 * 1024  # a key of 16 KiB is some 22 KiB of base64
 HTTP_MAX_KEY = 16 * 1024
@@ -139,6 +175,13 @@ RE_APT_URL = re.compile(r"https://([a-z0-9.-]{1,253})(?::[0-9]{1,5})?/[A-Za-z0-9
 RE_CONFIG_PASSWORD = re.compile(r"[A-HJ-NP-Za-km-z2-9]{20}")
 RE_NONCE = re.compile(r"[0-9a-f]{%d}" % (2 * NONCE_BYTES))
 RE_PROOF = re.compile(r"[0-9a-f]{64}")
+RE_LOGIN = re.compile(r"[a-z][a-z0-9_-]{2,31}")  # the login of a fleet controller (SSH, Node-RED)
+RE_LOGIN_PASSWORD = re.compile(r"[A-Za-z0-9]{16,64}")  # its password (SSH and sudo, the Web UI, Node-RED)
+RE_VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")  # a name go-web-ui's parameters.js can hold
+RE_BCRYPT = re.compile(r"\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}")
+RE_SUDO_ALL = re.compile(r"\(ALL(?: ?: ?ALL)?\) ALL\b")
+# go-web-ui's own pattern (handlers/parameters.py): `<alias>: process.env.<ENV> = "<value>",`
+RE_PARAMS_LINE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*:\s*process\.env\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"((?:[^"\\]|\\.)*)"')
 RE_ORIGIN_LOCAL = re.compile(r"http://(localhost|127\.0\.0\.1)(:[0-9]{1,5})?")
 RE_NUMERIC_VERSION = re.compile(r"[0-9]{1,9}(\.[0-9]{1,9}){0,7}")
 RE_REQ = re.compile(r"[A-Za-z0-9_-]{1,40}")
@@ -380,6 +423,11 @@ def remove_file(path: str) -> None:
         os.unlink(path)
     except FileNotFoundError:
         pass
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        os.chmod(path, 0o600)  # the tests: Windows does not remove a read-only file (the sudo rule is 0440)
+        os.unlink(path)
 
 
 def sha256_file(path: str) -> str:
@@ -420,12 +468,15 @@ def tail(text: str, limit: int = LOG_TAIL) -> str:
     return text if len(text) <= limit else "..." + text[-limit:]
 
 
-def run_command(argv: List[str], timeout: float, env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
-    """Run a program (an argument list, never a shell). Returns (exit code, stdout+stderr)."""
+def run_command(argv: List[str], timeout: float, env: Optional[Dict[str, str]] = None,
+                input: Optional[str] = None, cwd: Optional[str] = None) -> Tuple[int, str]:  # noqa: A002
+    """Run a program (an argument list, never a shell). Returns (exit code, stdout+stderr).
+    `input` is what it reads on stdin (a password goes there, never on the command line)."""
     try:
-        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stdin: Dict[str, Any] = {"stdin": subprocess.DEVNULL} if input is None else {"input": input}
+        result = subprocess.run(argv, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors="replace",
-                                timeout=timeout, env=env)
+                                timeout=timeout, env=env, cwd=cwd, **stdin)
     except subprocess.TimeoutExpired:
         return -1, "%s: timed out after %d s" % (argv[0], timeout)
     except OSError as exc:
@@ -2089,18 +2140,21 @@ class Refusal(Exception):
     The message never holds a password, a proof or a nonce."""
 
     def __init__(self, status: int, code: str, message: str, field: Optional[str] = None,
-                 retry_after: Optional[int] = None) -> None:
+                 retry_after: Optional[int] = None, step: Optional[str] = None) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
         self.field = field
         self.retry_after = retry_after
+        self.step = step  # which step of the lock-down stopped (1.8.0)
 
     def body(self) -> Dict[str, Any]:
         body: Dict[str, Any] = {"error": self.code, "message": self.message}
         if self.field:
             body["field"] = self.field
+        if self.step:
+            body["step"] = self.step
         if self.retry_after:
             body["retry_after"] = self.retry_after
         return body
@@ -2110,7 +2164,8 @@ class Enrolment:
     """The body of POST /fleet, checked (parse_enrolment). It holds passwords: never logged."""
 
     __slots__ = ("serial", "app_id", "broker_host", "broker_port", "broker_password", "apt_url",
-                 "apt_host", "apt_suite", "apt_component", "apt_key", "config_password", "proof")
+                 "apt_host", "apt_suite", "apt_component", "apt_key", "config_password", "proof",
+                 "services", "username", "password", "variables")
 
     def __repr__(self) -> str:
         return "Enrolment(serial=%r, app_id=%r)" % (self.serial, self.app_id)
@@ -2184,7 +2239,8 @@ def parse_enrolment(raw: bytes) -> Enrolment:
     if version != ENROLMENT_VERSION:
         raise Refusal(400, "version", "This go-deploy (%s) takes an enrolment of version %d, not %s."
                       % (VERSION, ENROLMENT_VERSION, printable(version, 20)), field="v")
-    _only(body, ("v", "serial", "app_id", "broker", "apt", "config_password", "proof"), "")
+    _only(body, ("v", "serial", "app_id", "broker", "apt", "services", "credentials", "variables",
+                 "config_password", "proof"), "")
     broker = _block(body, "broker", ("host", "port", "password"))
     apt = _block(body, "apt", ("url", "suite", "component", "key"))
 
@@ -2236,7 +2292,71 @@ def parse_enrolment(raw: bytes) -> Enrolment:
         e.proof = _text(body, "proof", "", RE_PROOF, "64 lower-case hexadecimal digits")
     if e.config_password is not None and e.proof is not None:
         raise _invalid("proof", "and config_password do not go together")
+    e.services = _parse_services(body) if "services" in body else None
+    e.username, e.password = _parse_credentials(body) if "credentials" in body else (None, None)
+    e.variables = _parse_variables(body) if "variables" in body else None
     return e
+
+
+def _parse_services(body: Dict[str, Any]) -> Dict[str, bool]:
+    """The block "services": each of the four, on (true) or off (false). All four are named, so
+    what the Suite shows is what it sent and nothing is left to a default here."""
+    block = _block(body, "services", tuple(name for name, _unit in SERVICES))
+    out: Dict[str, bool] = {}
+    for name, _unit in SERVICES:
+        value = _member(block, name, "services.")
+        if type(value) is not bool:
+            raise _invalid("services." + name, "is not true or false")
+        out[name] = value
+    return out
+
+
+def _parse_credentials(body: Dict[str, Any]) -> Tuple[str, str]:
+    """The block "credentials": the login of this controller and its password."""
+    block = _block(body, "credentials", ("username", "password"))
+    username = _text(block, "username", "credentials.", RE_LOGIN,
+                     "3 to 32 lower-case letters, digits, '_' or '-' that start with a letter")
+    if username in (name.lower() for name in DEFAULT_LOGINS):
+        raise _invalid("credentials.username", "is a login every controller has: it is the one that is closed")
+    password = _text(block, "password", "credentials.", RE_LOGIN_PASSWORD, "16 to 64 letters and digits")
+    return username, password
+
+
+def variable_value_problem(value: str) -> Optional[str]:
+    """Why a value cannot be kept in both tables, or None. A quote, a backslash, a newline and a
+    tab are written escaped and come back as they were (go-web-ui's writer and parser); a carriage
+    return or another control character would break parameters.js or not come back, so it is
+    refused, as is half a surrogate pair (it cannot be written as UTF-8)."""
+    if len(value) > VARIABLE_VALUE_MAX:
+        return "is longer than %d characters" % VARIABLE_VALUE_MAX
+    for char in value:
+        code = ord(char)
+        if char in "\n\t":
+            continue
+        if code < 0x20 or 0x7f <= code < 0xa0 or code in (0x2028, 0x2029) or 0xd800 <= code <= 0xdfff:
+            return "has a character that cannot be kept (a carriage return or another control character)"
+    return None
+
+
+def _parse_variables(body: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """The block "variables": name → text, in the order they were sent."""
+    block = _member(body, "variables", "")
+    if not isinstance(block, dict):
+        raise _invalid("variables", "is not an object")
+    if len(block) > VARIABLES_MAX:
+        raise _invalid("variables", "has more than %d variables" % VARIABLES_MAX)
+    out: List[Tuple[str, str]] = []
+    for name, value in block.items():
+        if not RE_VARIABLE.fullmatch(name):
+            raise _invalid("variables", "has a name that is not 1 to 64 letters, digits or '_' and does not "
+                           "start with a digit")
+        if type(value) is not str:
+            raise _invalid("variables." + name, "is not a string")
+        problem = variable_value_problem(value)
+        if problem:
+            raise _invalid("variables." + name, problem)
+        out.append((name, value))
+    return out
 
 
 def enrolment_files(e: Enrolment) -> List[Tuple[str, int, bytes]]:
@@ -2287,11 +2407,23 @@ def _write_temp(path: str, mode: int, data: bytes) -> str:
     return tmp
 
 
-def write_file_atomic(path: str, mode: int, data: bytes) -> None:
-    """Replace a file at once: a reader finds the old file or the new one, never a part."""
+def _replace(tmp: str, path: str) -> None:
+    if os.name == "nt":  # the tests: Windows does not replace a read-only file (the sudo rule is 0440)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    os.replace(tmp, path)
+
+
+def write_file_atomic(path: str, mode: int, data: bytes, owner: Optional[Tuple[int, int]] = None) -> None:
+    """Replace a file at once: a reader finds the old file or the new one, never a part. `owner`
+    (uid, gid) keeps a file of another program whose it was."""
     tmp = _write_temp(path, mode, data)
     try:
-        os.replace(tmp, path)
+        if owner is not None and hasattr(os, "chown") and _euid() == 0:
+            os.chown(tmp, owner[0], owner[1])
+        _replace(tmp, path)
     except BaseException:
         remove_file(tmp)
         raise
@@ -2468,7 +2600,9 @@ class Endpoint:
     def __init__(self, *, runner: Callable[..., Tuple[int, str]] = run_command,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
                  busy: Callable[[], bool] = lambda: False,
-                 on_enrolled: Callable[[], Any] = lambda: None) -> None:
+                 on_enrolled: Callable[[], Any] = lambda: None,
+                 lockdown: Optional["Lockdown"] = None) -> None:
+        self.lockdown = lockdown or Lockdown(runner=runner)
         self._runner = runner
         self._clock = clock
         self._wall = wall
@@ -2615,9 +2749,30 @@ class Endpoint:
                 raise _invalid("proof", "is missing: this controller has a configuration password")
             self._prove(peer, read_config_password(CONFIG_PASSWORD_FILE)[1], e.proof)
 
+        # The blocks of the lock-down (1.8.0). Without one, everything below is 1.7.0's enrolment.
+        if e.username is not None:
+            try:  # what can be known before anything is written
+                self.lockdown.preflight(e.username)
+            except LockdownError as exc:
+                raise self._lockdown_refusal(exc, "Nothing was changed.")
+
         files = enrolment_files(e)
         before = [(path, _file_before(path)) for path, _mode, _data in files]
         claimed = False
+        undo: Undo = []
+        applied: Dict[str, Any] = {}
+        forced: Dict[str, str] = {}
+        restart: List[str] = []
+
+        def put_back() -> bool:
+            # As it was: what was written goes back, and a password set here is taken off again.
+            clean = run_undo(undo)
+            for path, old in before:
+                _put_back(path, old)
+            if claimed:
+                remove_file(CONFIG_PASSWORD_FILE)
+            return clean
+
         try:
             if state == "open":
                 # First: whoever comes second finds a controller that asks for the proof.
@@ -2625,15 +2780,21 @@ class Endpoint:
                 claimed = True
             for path, mode, data in files:
                 write_file_atomic(path, mode, data)
+            if e.variables is not None:
+                applied["variables"] = write_variables(e.variables, undo)
+            if e.username is not None and e.password is not None:
+                # Makes and checks the login, then closes root: when this returns nothing is put back.
+                applied["credentials"], forced, restart = self.lockdown.close(e.username, e.password, undo)
         except FileExistsError:
             raise Refusal(409, "has_password", "This controller has a configuration password already: an "
                           "enrolment needs the proof of it.", field="config_password")
+        except LockdownError as exc:
+            log.error("Endpoint: the %s of the enrolment stopped at the step %s: %s", exc.block, exc.step, exc.message)
+            raise self._lockdown_refusal(exc, "Everything was put back: the controller is as it was."
+                                         if put_back() else "Not everything could be put back: the journal of "
+                                         "go-deploy on the controller says what. Root is not closed.")
         except OSError as exc:
-            # As it was: what was written goes back, and a password set here is taken off again.
-            for path, old in before:
-                _put_back(path, old)
-            if claimed:
-                remove_file(CONFIG_PASSWORD_FILE)
+            put_back()
             log.error("Endpoint: the fleet settings could not be written: %s", exc)
             raise Refusal(500, "write", "The fleet settings could not be written (%s). Nothing was changed."
                           % (exc.strerror or type(exc).__name__))
@@ -2642,9 +2803,40 @@ class Endpoint:
                 remove_file(leftover)
             except OSError as exc:
                 log.warning("Endpoint: cannot remove %s: %s", leftover, exc)
+        if e.services is not None or forced or restart:
+            if e.services is not None and e.services["web_ui"] and e.username is None:
+                # Switched on without a new login: still only over TLS on a fleet controller.
+                status, https, changed = self.lockdown.secure_webui(None, [])
+                if status == "failed" or (status == "kept" and not https):
+                    forced["web_ui"] = "no_https"
+                if changed:
+                    restart.append("web_ui")
+            services = self.lockdown.apply_services(e.services, forced, restart)
+            if services:
+                applied["services"] = services
         log.info("Endpoint: enrolled in the fleet of %s (broker %s:%d, apt %s)%s", e.app_id, e.broker_host,
                  e.broker_port, e.apt_url, "; the configuration password is set" if claimed else "")
-        return self.info()
+        if applied:  # states and counts only: never a value of a variable, a password or a hash
+            log.info("Endpoint: with the enrolment: %s", printable(json.dumps(applied, sort_keys=True), 900))
+        info = self.info()
+        if applied:
+            info["applied"] = applied
+        return info
+
+    @staticmethod
+    def _lockdown_refusal(exc: LockdownError, after: str) -> Refusal:
+        if exc.step == "username":
+            return Refusal(409, "username", "%s %s" % (exc.message, after), field="credentials.username")
+        return Refusal(500, "variables" if exc.block == "variables" else "lockdown",
+                       "%s %s" % (exc.message, after), field=exc.block, step=exc.step)
+
+    def wait_idle(self, timeout: float) -> bool:
+        """Wait for an enrolment that is under way (go-deploy is asked to stop): a lock-down is
+        finished or put back, not cut off. False when it still runs after `timeout` seconds."""
+        if self._enrolling.acquire(timeout=timeout):
+            self._enrolling.release()
+            return True
+        return False
 
 
 def _file_before(path: str) -> Optional[Tuple[int, bytes]]:
@@ -2667,6 +2859,754 @@ def _put_back(path: str, old: Optional[Tuple[int, bytes]]) -> None:
             write_file_atomic(path, old[0], old[1])
     except OSError as exc:
         log.error("Endpoint: cannot put %s back: %s", path, exc)
+
+
+# ══ The lock-down of an enrolment (1.8.0) ═════════════════════════════════════════════════════════
+#
+# Three optional blocks of the body of POST /fleet: "variables" (the application's variables, written
+# once), "credentials" (the login of this controller; root and the other logins of the image are
+# closed) and "services" (which of four services run). README, *The lock-down*.
+#
+# The order is what keeps a controller from locking its owner out: everything that can fail comes
+# first and is put back when it does; the new login is made and checked for real before the old
+# ones are closed; closing them is the last thing that can fail. After every step what is on disk
+# is a controller someone can log in to: until the last step with the old login, from the check on
+# also with the new one.
+
+class LockdownError(Exception):
+    """A step that could not be done. `block` is the block of the body, `step` a word for the page,
+    the message a sentence for a person: never a password, a hash or the output of a program."""
+
+    def __init__(self, block: str, step: str, message: str) -> None:
+        super().__init__(message)
+        self.block = block
+        self.step = step
+        self.message = message
+
+
+Undo = List[Tuple[str, Callable[[], Any]]]  # what puts a step back, with a name for the journal
+
+
+def run_undo(undo: Undo) -> bool:
+    """Put back what was done, the last step first. False when a step could not be put back (the
+    journal says which); the others are still tried."""
+    clean = True
+    while undo:
+        what, action = undo.pop()
+        try:
+            action()
+        except Exception as exc:  # also a LockdownError of a command that puts back
+            clean = False
+            log.error("Lock-down: cannot put %s back: %s", what, exc)
+    return clean
+
+
+def foreign_before(path: str) -> Optional[Tuple[int, bytes, Tuple[int, int]]]:
+    """(mode, contents, (uid, gid)) of a file of another program that is about to be changed; None
+    when it is not there. OSError when it is there but is not a plain file that can be put back
+    whole (a link, a directory, larger than 1 MiB): such a file is left alone."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > FOREIGN_FILE_MAX:
+        raise OSError(errno.EINVAL, "not a plain file of at most %d KiB" % (FOREIGN_FILE_MAX // 1024), path)
+    with open(path, "rb") as f:
+        return stat.S_IMODE(st.st_mode), f.read(FOREIGN_FILE_MAX), (st.st_uid, st.st_gid)
+
+
+def foreign_put_back(path: str, before: Optional[Tuple[int, bytes, Tuple[int, int]]]) -> None:
+    if before is None:
+        remove_file(path)
+    else:
+        write_file_atomic(path, before[0], before[1], before[2])
+
+
+def foreign_write(path: str, data: bytes, undo: Undo, mode: Optional[int] = None) -> bool:
+    """Replace a file of another program at once, with the mode (unless one is given) and the
+    owner it had, and remember how to put it back. False when it holds this already."""
+    before = foreign_before(path)
+    if before is not None and before[1] == data and (mode is None or before[0] == mode):
+        return False
+    write_file_atomic(path, mode if mode is not None else (before[0] if before else 0o644), data,
+                      before[2] if before else None)
+    undo.append((path, lambda: foreign_put_back(path, before)))
+    return True
+
+
+# ── Passwords as each program keeps them ──
+
+_CRYPT: Any = None  # libcrypt (libxcrypt), loaded when first asked; False when it is not there
+
+
+def _crypt_library() -> Any:
+    """libcrypt through ctypes: Python's own crypt module is gone since 3.13 (trixie), and libcrypt
+    is on every Debian (libcrypt1 is essential). It makes bcrypt and reads every hash of /etc/shadow."""
+    global _CRYPT
+    if _CRYPT is None:
+        _CRYPT = False
+        try:
+            import ctypes
+            import ctypes.util
+            try:
+                lib = ctypes.CDLL("libcrypt.so.1")
+            except OSError:
+                lib = ctypes.CDLL(ctypes.util.find_library("crypt") or "libcrypt.so")
+            lib.crypt_rn.restype = ctypes.c_char_p
+            lib.crypt_rn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int]
+            lib.crypt_gensalt_rn.restype = ctypes.c_char_p
+            lib.crypt_gensalt_rn.argtypes = [ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p, ctypes.c_int,
+                                             ctypes.c_char_p, ctypes.c_int]
+            _CRYPT = (ctypes, lib)
+        except (ImportError, OSError, AttributeError):
+            pass
+    return _CRYPT or None
+
+
+def crypt_hash(phrase: str, setting: str) -> Optional[str]:
+    """crypt(3): the hash of a phrase under a setting (a salt, or a whole hash to check against)."""
+    loaded = _crypt_library()
+    if loaded is None:
+        return None
+    ctypes, lib = loaded
+    data = ctypes.create_string_buffer(CRYPT_DATA_BYTES)
+    try:
+        out = lib.crypt_rn(phrase.encode("utf-8"), setting.encode("ascii", "replace"), data, len(data))
+        text = out.decode("ascii", "replace") if out else ""
+    finally:
+        ctypes.memset(data, 0, len(data))
+    return text if text and not text.startswith("*") else None
+
+
+def bcrypt_hash(password: str) -> Optional[str]:
+    """A bcrypt hash ($2b$) as Node-RED's adminAuth takes it; None when this libcrypt has no bcrypt."""
+    loaded = _crypt_library()
+    if loaded is None:
+        return None
+    ctypes, lib = loaded
+    out = ctypes.create_string_buffer(64)
+    random = secrets.token_bytes(16)
+    setting = lib.crypt_gensalt_rn(b"$2b$", NODERED_BCRYPT_COST, random, len(random), out, len(out))
+    if not setting:
+        return None
+    hashed = crypt_hash(password, setting.decode("ascii", "replace"))
+    return hashed if hashed and RE_BCRYPT.fullmatch(hashed) else None
+
+
+def crypt_verify(password: str, hashed: str) -> bool:
+    """Whether a hash (of /etc/shadow, or a bcrypt one) is the hash of this password."""
+    if not hashed or hashed[0] in "!*":
+        return False
+    again = crypt_hash(password, hashed)
+    return again is not None and hmac.compare_digest(again, hashed)
+
+
+def webui_pass_hash(password: str) -> str:
+    """go-web-ui keeps the SHA-256 of its passkey as hex in pass_hash (app.py, passkey_matches)."""
+    return hashlib.sha256(password.encode()).hexdigest()
+
+
+# ── /etc/passwd, /etc/shadow, /etc/group: read only; the programs of shadow-utils write them ──
+
+def _colon_entry(path: str, name: str) -> Optional[List[str]]:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                fields = line.rstrip("\n").split(":")
+                if fields[0] == name:
+                    return fields
+    except OSError:
+        return None
+    return None
+
+
+def read_account(name: str) -> Optional[Dict[str, str]]:
+    fields = _colon_entry(PASSWD_FILE, name)
+    if fields is None or len(fields) < 7:
+        return None
+    return {"uid": fields[2], "home": fields[5], "shell": fields[6]}
+
+
+def read_shadow(name: str) -> Optional[List[str]]:
+    """The line of /etc/shadow of a login, in fields: [name, hash, last change, ..., expires, ]."""
+    fields = _colon_entry(SHADOW_FILE, name)
+    return fields + [""] * (9 - len(fields)) if fields is not None and len(fields) >= 2 else None
+
+
+def password_usable(hashed: str) -> bool:
+    """Whether a hash of /etc/shadow lets someone in with a password ("!" and "*" do not; an
+    empty one lets everybody in)."""
+    return not hashed.startswith(("!", "*"))
+
+
+def fleet_logins() -> Tuple[Optional[str], List[str]]:
+    """(the login go-deploy made for the fleet, the ones it made before and has closed since)."""
+    data = read_json(LOCKDOWN_FILE)
+    if not isinstance(data, dict):
+        return None, []
+    user = data.get("user")
+    retired = data.get("retired")
+    return (user if isinstance(user, str) and RE_LOGIN.fullmatch(user) else None,
+            [name for name in retired if isinstance(name, str) and RE_LOGIN.fullmatch(name)]
+            if isinstance(retired, list) else [])
+
+
+# ── go-web-ui's settings, as conf.py reads and writes them ──
+
+def webui_conf(text: str) -> Dict[str, str]:
+    conf: Dict[str, str] = {}
+    for line in text.splitlines():
+        if line.startswith("#"):
+            continue
+        option = line.split("=", 1)
+        if len(option) == 2:
+            conf[option[0].strip().lower()] = option[1].strip()
+    return conf
+
+
+def webui_conf_text(text: str, changes: Dict[str, str]) -> str:
+    """write_conf of go-web-ui: every line stays where it is (comments, order, keys it does not
+    know); a key that changes is replaced on its line, a new one is added at the end. Unlike
+    go-web-ui, on every line that sets it: it reads the last one, and that must be this value."""
+    lines, written = [], set()
+    for line in text.splitlines():
+        key = line.split("=", 1)[0].strip().lower() if not line.startswith("#") and "=" in line else None
+        if key in changes:
+            lines.append("%s=%s" % (key, changes[key]))
+            written.add(key)
+        else:
+            lines.append(line)
+    lines.extend("%s=%s" % (key, value) for key, value in changes.items() if key not in written)
+    return "\n".join(lines) + "\n"
+
+
+def webui_serves_https(conf: Dict[str, str]) -> bool:
+    """Whether go-web-ui starts with TLS on these settings (go_webui.py): ssl_gen, or a certificate
+    and a key that are both there."""
+    if conf.get("ssl_gen", "").lower() in ("y", "yes", "true"):
+        return True
+    cert, key = conf.get("ssl_cert", ""), conf.get("ssl_key", "")
+    return bool(cert and key) and os.path.exists(cert) and os.path.exists(key)
+
+
+# ── Node-RED's settings.js ──
+
+NODERED_BEGIN = "// >>> go-deploy: the login of the editor of this fleet controller. Written at enrolment; do not edit."
+NODERED_END = "// <<< go-deploy"
+# Loads the settings as Node-RED does and looks whether the login is the one that was written.
+NODERED_CHECK = ('const s=require(process.argv[1]);const a=s&&s.adminAuth;'
+                 'process.exit(a&&a.type==="credentials"&&Array.isArray(a.users)&&a.users.length===1'
+                 '&&a.users[0].username===process.argv[2]&&typeof a.users[0].password==="string"'
+                 '&&a.users[0].password.length===60?0:1)')
+
+
+def nodered_settings_text(text: str, username: str, hashed: str) -> str:
+    """settings.js with the login of the editor set. The file is JavaScript somebody may have
+    changed, so nothing in it is taken apart: an assignment after everything else replaces
+    whatever adminAuth it set, between two marks so the next enrolment finds and replaces it."""
+    start = text.find(NODERED_BEGIN)
+    if start >= 0:
+        end = text.find(NODERED_END, start)
+        text = text[:start] + (text[end + len(NODERED_END):] if end >= 0 else "")
+    block = ('%s\nmodule.exports.adminAuth = {type: "credentials", users: '
+             '[{username: "%s", password: "%s", permissions: "*"}]};\n%s\n'
+             % (NODERED_BEGIN, username, hashed, NODERED_END))
+    return text.rstrip("\n") + "\n\n" + block
+
+
+# ── The application's variables, as go-web-ui keeps them (handlers/parameters.py) ──
+
+def _stringify(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def js_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
+
+
+def js_unescape(text: str) -> str:
+    return (text.replace("\\\\", "\x00").replace('\\"', '"').replace("\\n", "\n").replace("\\t", "\t")
+            .replace("\x00", "\\"))
+
+
+def parse_parameters(text: str) -> List[Tuple[str, str, str]]:
+    """(alias, environment variable, value) of every line of a parameters.js."""
+    return [(m.group(1), m.group(2), js_unescape(m.group(3))) for m in RE_PARAMS_LINE.finditer(text)]
+
+
+def format_parameters(entries: List[Tuple[str, str, str]]) -> str:
+    lines = ["module.exports = {"]
+    for index, (alias, env, value) in enumerate(entries):
+        lines.append('%s: process.env.%s = "%s"%s' % (alias, env, js_escape(value),
+                                                    "," if index < len(entries) - 1 else ""))
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def merge_parameters(entries: List[Tuple[str, str, str]],
+                     variables: List[Tuple[str, str]]) -> List[Tuple[str, str, str]]:
+    """Every variable as `NAME: process.env.NAME`, in the place of the first line that had that
+    name (as alias or as variable), else at the end; other lines stay as they are."""
+    out = list(entries)
+    for name, value in variables:
+        places = [i for i, (alias, env, _value) in enumerate(out) if name in (alias, env)]
+        if places:
+            out[places[0]] = (name, name, value)
+            for index in reversed(places[1:]):
+                del out[index]
+        else:
+            out.append((name, name, value))
+    return out
+
+
+def _read_text(path: str) -> Optional[str]:
+    before = foreign_before(path)
+    return None if before is None else before[1].decode("utf-8")
+
+
+def variables_files(variables: List[Tuple[str, str]]) -> List[Tuple[str, bytes]]:
+    """What writing the variables changes, (path, contents), in the order it is written. Nothing
+    is written here. Both tables under the same name: config.json for the application,
+    parameters.js for Node-RED, each as go-web-ui writes it, with the old places it mirrors to
+    where those exist. Every key and line that is not one of these variables stays."""
+    try:
+        # config.json: a missing one starts from the old places, as go-web-ui's first read does.
+        text = _read_text(APP_CONFIG_FILE)
+        if text is not None:
+            config = json.loads(text)
+            if not isinstance(config, dict):
+                raise ValueError("not a JSON object")
+        else:
+            config = {}
+            legacy = _read_text(LEGACY_APP_CONFIG)
+            if legacy is not None:
+                try:
+                    loaded = json.loads(legacy)
+                    config.update(loaded if isinstance(loaded, dict) else {})
+                except ValueError:
+                    pass
+            if os.path.isdir(LEGACY_SIMULINK_DIR):
+                for entry in sorted(os.listdir(LEGACY_SIMULINK_DIR)):
+                    path = os.path.join(LEGACY_SIMULINK_DIR, entry)
+                    if os.path.isfile(path) and not os.path.islink(path):
+                        try:
+                            config[entry] = (_read_text(path) or "").strip()
+                        except (OSError, UnicodeDecodeError):
+                            pass
+        cleaned = {str(k): _stringify(v) for k, v in config.items() if str(k).strip()}
+        cleaned.update(variables)
+        config_data = (json.dumps(cleaned, indent=4) + "\n").encode("utf-8")
+        files = [(APP_CONFIG_FILE, config_data)]
+        if os.path.isfile(LEGACY_APP_CONFIG):
+            files.append((LEGACY_APP_CONFIG, config_data))
+        for name, value in variables:  # only these names, and only a file that is there already
+            path = os.path.join(LEGACY_SIMULINK_DIR, name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                files.append((path, value.encode("utf-8")))
+
+        text = _read_text(APP_PARAMS_FILE)
+        if text is None:
+            text = _read_text(LEGACY_APP_PARAMS) or ""
+        params = format_parameters(merge_parameters(parse_parameters(text), variables)).encode("utf-8")
+        files.append((APP_PARAMS_FILE, params))
+        if os.path.isfile(LEGACY_APP_PARAMS):
+            files.append((LEGACY_APP_PARAMS, params))
+        return files
+    except (OSError, ValueError) as exc:  # ValueError: not JSON, not UTF-8
+        raise LockdownError("variables", "read", "The variables this controller has cannot be read (%s), so "
+                            "they cannot be kept." % (getattr(exc, "strerror", None) or type(exc).__name__))
+
+
+def write_variables(variables: List[Tuple[str, str]], undo: Undo) -> Dict[str, Any]:
+    """Write the variables; `undo` learns how to put every file back. Never a value in a log line."""
+    files = variables_files(variables)
+    try:
+        for path, data in files:
+            foreign_write(path, data, undo)
+    except OSError as exc:
+        raise LockdownError("variables", "write", "The variables could not be written (%s)."
+                            % (exc.strerror or type(exc).__name__))
+    return {"written": len(variables)}
+
+
+# ── The login and the services ──
+
+SUDOERS_TEXT = ("# GOcontroll fleet: the login the GOcontroll Suite made for this controller has root rights.\n"
+                "# go-deploy writes this file at enrolment.\n%s ALL=(ALL:ALL) ALL\n")
+SSHD_DROPIN_TEXT = ("# GOcontroll fleet: no login as root over SSH (go-deploy, at enrolment). The login of this\n"
+                    "# controller is the one of the GOcontroll Suite; it has root rights through sudo.\n"
+                    "PermitRootLogin no\n")
+
+
+class Lockdown:
+    """The steps of the blocks "credentials" and "services". Every program is started through
+    `runner` (an argument list; a password only ever on stdin), every path is a constant."""
+
+    TOOLS = ("useradd", "usermod", "userdel", "chpasswd", "visudo", "sudo")
+
+    def __init__(self, runner: Callable[..., Tuple[int, str]] = run_command,
+                 which: Callable[[str], Optional[str]] = shutil.which,
+                 sync: Optional[Callable[[], Any]] = None) -> None:
+        self._runner = runner
+        self._which = which
+        self._sync = sync or getattr(os, "sync", lambda: None)
+
+    # ── Programs ──
+    def _run(self, argv: List[str], timeout: float = 30, input: Optional[str] = None,  # noqa: A002
+             cwd: Optional[str] = None, secret: bool = False) -> Tuple[int, str]:
+        extra: Dict[str, Any] = {}
+        if input is not None:
+            extra["input"] = input
+        if cwd is not None:
+            extra["cwd"] = cwd
+        rc, out = self._runner(argv, timeout, dict(os.environ, LC_ALL="C"), **extra)
+        if rc != 0:  # what a program says may quote its input: never of one that was given a password
+            log.warning("Lock-down: %s ended with %d%s", " ".join(argv[:2]), rc,
+                        "" if secret else ": " + printable(tail(out, 300), 320))
+        return rc, out
+
+    def _must(self, step: str, argv: List[str], what: str, **kwargs: Any) -> str:
+        rc, out = self._run(argv, **kwargs)
+        if rc != 0:
+            raise LockdownError("credentials", step, "%s (%s ended with %d)." % (what, argv[0], rc))
+        return out
+
+    # ── Before anything is written ──
+    def preflight(self, user: str) -> None:
+        """What can be known without changing anything: the programs are there, libcrypt makes and
+        reads hashes, the name is free or go-deploy's own, a login other than root is let in."""
+        missing = [tool for tool in self.TOOLS if not self._which(tool)]
+        if missing:
+            raise LockdownError("credentials", "tools", "This controller has no %s, so a login with root "
+                                "rights cannot be made on it." % ", ".join(missing))
+        probe = bcrypt_hash("go-deploy")
+        if probe is None or not crypt_verify("go-deploy", probe) or crypt_verify("go-deplox", probe):
+            raise LockdownError("credentials", "tools", "This controller's libcrypt cannot be used to check "
+                                "a password, so the new login cannot be checked before root is closed.")
+        mine, retired = fleet_logins()
+        if user != mine and user not in retired and (read_account(user) is not None or _colon_entry(GROUP_FILE, user) is not None):
+            raise LockdownError("credentials", "username", "This controller has an account or a group with "
+                                "that name already, and go-deploy did not make it.")
+        if os.path.lexists(NOLOGIN_FILE):
+            raise LockdownError("credentials", "check", "%s is on this controller: only root can log in "
+                                "while it is there, so root is not closed." % NOLOGIN_FILE)
+
+    # ── The new login ──
+    def _make_login(self, user: str, password: str, undo: Undo) -> str:
+        mine, retired = fleet_logins()
+        # First the note that the name is go-deploy's: a start that was cut off is taken up again
+        # by the next enrolment instead of being refused as somebody else's account.
+        record_before = _file_before(LOCKDOWN_FILE)
+        try:
+            if mine != user:
+                kept = [name for name in ([mine] if mine else []) + retired if name != user]
+                write_file_atomic(LOCKDOWN_FILE, 0o600,
+                                  (json.dumps({"user": user, "retired": kept}) + "\n").encode("ascii"))
+                undo.append((LOCKDOWN_FILE, lambda: _put_back(LOCKDOWN_FILE, record_before)))
+        except OSError as exc:
+            raise LockdownError("credentials", "account", "The login could not be noted (%s)."
+                                % (exc.strerror or type(exc).__name__))
+        if read_account(user) is None:
+            argv = ["useradd", "--create-home", "--user-group", "--comment", "GOcontroll fleet"]
+            if os.path.exists(LOGIN_SHELL):
+                argv += ["--shell", LOGIN_SHELL]
+            self._must("account", argv + [user], "The account could not be made")
+            undo.append(("the account", lambda: self._must("account", ["userdel", "--remove", user],
+                                                            "The account could not be removed")))
+            made = "created"
+        else:
+            entry = read_shadow(user)
+            old = entry[1] if entry else ""
+            if old:  # a hash on stdin (chpasswd -e), never on a command line
+                undo.append(("the password of the login", lambda: self._must(
+                    "password", ["chpasswd", "-e"], "The old password could not be put back",
+                    input="%s:%s\n" % (user, old), secret=True)))
+            made = "kept"
+        self._must("password", ["chpasswd"], "The password could not be set",
+                   input="%s:%s\n" % (user, password), secret=True)
+        return made
+
+    def _give_sudo(self, user: str, undo: Undo) -> None:
+        """The sudo rule: checked alone before it is in place (a broken file in sudoers.d stops
+        sudo for everybody), then checked as part of the whole."""
+        try:
+            before = foreign_before(SUDOERS_FILE)
+            tmp = _write_temp(SUDOERS_FILE, 0o440, (SUDOERS_TEXT % user).encode("ascii"))
+            try:
+                self._must("sudo", ["visudo", "-c", "-f", tmp], "The sudo rule does not pass visudo")
+                _replace(tmp, SUDOERS_FILE)
+            except BaseException:
+                remove_file(tmp)
+                raise
+            _sync_directory(os.path.dirname(SUDOERS_FILE))
+        except OSError as exc:
+            raise LockdownError("credentials", "sudo", "The sudo rule could not be written (%s)."
+                                % (exc.strerror or type(exc).__name__))
+        undo.append((SUDOERS_FILE, lambda: foreign_put_back(SUDOERS_FILE, before)))
+        out = self._must("sudo", ["visudo", "-c"], "sudo's rules do not pass visudo")
+        if SUDOERS_FILE not in out:
+            raise LockdownError("credentials", "sudo", "sudo on this controller does not read %s."
+                                % os.path.dirname(SUDOERS_FILE))
+
+    def sshd_settings(self, user: str) -> Optional[Dict[str, List[str]]]:
+        """What sshd would apply to a login of this user from the network (sshd -T); None when
+        its configuration does not parse."""
+        try:
+            os.makedirs(SSHD_RUN_DIR, mode=0o755, exist_ok=True)
+        except OSError:
+            pass
+        rc, out = self._run(["sshd", "-T", "-C", "user=%s,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22"
+                             % user])
+        if rc != 0:
+            return None
+        settings: Dict[str, List[str]] = {}
+        for line in out.splitlines():
+            key, _blank, value = line.strip().partition(" ")
+            if key:
+                settings.setdefault(key.lower(), []).extend(value.split())
+        return settings
+
+    def _check_login(self, user: str, password: str) -> None:
+        """The check before root is closed: this login exists, can log in with this password, is
+        root through sudo, and sshd lets it in with a password. Each is asked of the system as it
+        now is, not taken from what the steps before returned."""
+        def fail(why: str) -> LockdownError:
+            return LockdownError("credentials", "check", "The new login was made but did not pass its check: "
+                                 "%s. Root is not closed." % why)
+
+        account = read_account(user)
+        if account is None:
+            raise fail("the account is not in %s" % PASSWD_FILE)
+        if not account["shell"] or os.path.basename(account["shell"]) in ("nologin", "false"):
+            raise fail("it has no shell")
+        if account["uid"] == "0":
+            raise fail("it is root itself")
+        entry = read_shadow(user)
+        if entry is None or not crypt_verify(password, entry[1]):
+            raise fail("its password in %s is not the one that was sent" % SHADOW_FILE)
+        if entry[2] == "0":
+            raise fail("it must change its password at the first login")
+        if entry[7].strip():
+            try:
+                if int(entry[7]) * 86400 <= time.time():
+                    raise fail("the account has expired")
+            except ValueError:
+                raise fail("the account has an expiry that cannot be read")
+        if os.path.lexists(NOLOGIN_FILE):
+            raise fail("%s is there" % NOLOGIN_FILE)
+        rc, out = self._run(["sudo", "-n", "-l", "-U", user])
+        if rc != 0 or not RE_SUDO_ALL.search(out):
+            raise fail("sudo does not give it root rights")
+        if self._which("sshd"):
+            settings = self.sshd_settings(user)
+            if settings is None:
+                raise fail("the configuration of sshd does not parse")
+            if settings.get("passwordauthentication") != ["yes"]:
+                raise fail("sshd on this controller takes no passwords")
+            if "allowusers" in settings or "allowgroups" in settings or user in settings.get("denyusers", []):
+                raise fail("sshd on this controller only lets named users or groups in")
+
+    # ── The passwords of the programs ──
+    def secure_webui(self, pass_hash: Optional[str], undo: Undo) -> Tuple[str, bool, bool]:
+        """go-web-ui: its passkey (when one is given) and HTTPS. Returns (what happened to the
+        passkey: "set", "kept", "not_installed" or "failed"; whether it will serve HTTPS; whether
+        its settings changed). The passkey of a fleet controller is its sudo password, so the Web
+        UI serves it over TLS (ssl_gen, a certificate of its own) or does not run."""
+        try:
+            before = foreign_before(WEBUI_CONF)
+            if before is None:
+                return "not_installed", False, False
+            text = before[1].decode("utf-8")
+            changes: Dict[str, str] = {}
+            if pass_hash is not None:
+                changes["pass_hash"] = pass_hash
+            https = webui_serves_https(webui_conf(text))
+            if not https and self._which("openssl"):  # go-web-ui makes its certificate with openssl
+                changes["ssl_gen"] = "true"
+                https = True
+            changed = bool(changes) and foreign_write(WEBUI_CONF, webui_conf_text(text, changes).encode("utf-8"),
+                                                      undo, mode=0o600)
+            return ("set" if pass_hash is not None else "kept"), https, changed
+        except (OSError, UnicodeDecodeError) as exc:
+            log.error("Lock-down: the settings of go-web-ui could not be changed: %s",
+                      getattr(exc, "strerror", None) or type(exc).__name__)
+            return "failed", False, False
+
+    def secure_nodered(self, user: str, password: str, undo: Undo) -> str:
+        """Node-RED: the login of its editor (adminAuth, a bcrypt hash), also while it is off.
+        "set", "not_installed" or "failed"."""
+        own: Undo = []
+        try:
+            before = foreign_before(NODERED_SETTINGS)
+            if before is None:
+                return "not_installed"
+            hashed = bcrypt_hash(password)
+            if hashed is None or not crypt_verify(password, hashed):
+                return "failed"
+            text = nodered_settings_text(before[1].decode("utf-8"), user, hashed)
+            foreign_write(NODERED_SETTINGS, text.encode("utf-8"), own)
+            if self._which("node"):  # as Node-RED will read it: the settings load and the login is this one
+                rc, _out = self._run(["node", "-e", NODERED_CHECK, "--", NODERED_SETTINGS, user], 60,
+                                     cwd=os.path.dirname(NODERED_SETTINGS))
+                if rc != 0:
+                    run_undo(own)
+                    return "failed"
+            undo.extend(own)
+            return "set"
+        except (OSError, UnicodeDecodeError) as exc:
+            run_undo(own)
+            log.error("Lock-down: the settings of Node-RED could not be changed: %s",
+                      getattr(exc, "strerror", None) or type(exc).__name__)
+            return "failed"
+
+    # ── Closing root ──
+    def _reload_sshd(self) -> bool:
+        """Have a running sshd read its configuration again. A reload, never a restart: whoever is
+        logged in stays logged in. An sshd that does not run reads it when it starts."""
+        if self._run(["systemctl", "is-active", "--quiet", "ssh.service"])[0] != 0:
+            return True
+        return self._run(["systemctl", "reload", "ssh.service"])[0] == 0
+
+    def _close_root_ssh(self, undo: Undo) -> str:
+        """No login as root over SSH, also not with a key. "closed"; "password" when this sshd
+        does not take the setting from sshd_config.d (root's password is locked all the same);
+        "not_installed" without sshd."""
+        if not self._which("sshd"):
+            return "not_installed"
+        own: Undo = []
+        try:
+            foreign_write(SSHD_DROPIN, SSHD_DROPIN_TEXT.encode("ascii"), own, mode=0o644)
+        except OSError as exc:
+            raise LockdownError("credentials", "sshd", "The setting of sshd could not be written (%s)."
+                                % (exc.strerror or type(exc).__name__))
+        if own:  # put back: the file as it was, then sshd reads it again
+            undo.append((SSHD_DROPIN, lambda: (run_undo(own), self._reload_sshd())))
+        self._must("sshd", ["sshd", "-t"], "The configuration of sshd does not parse with the new setting")
+        if not self._reload_sshd():
+            raise LockdownError("credentials", "sshd", "sshd did not take its new configuration.")
+        settings = self.sshd_settings("root")
+        return "closed" if settings is not None and settings.get("permitrootlogin") == ["no"] else "password"
+
+    def _lock_default_logins(self) -> List[str]:
+        """The point of no return: the passwords everybody knows stop working, on SSH, on both
+        serial consoles, on the display and for su. All of them or none."""
+        locked: List[str] = []
+        try:
+            for name in DEFAULT_LOGINS:
+                entry = read_shadow(name)
+                if entry is None or not password_usable(entry[1]):
+                    continue
+                self._must("root", ["usermod", "-L", name], "The password of %s could not be locked" % name)
+                locked.append(name)
+                entry = read_shadow(name)
+                if entry is None or password_usable(entry[1]):
+                    raise LockdownError("credentials", "root", "The password of %s is not locked after "
+                                        "usermod -L." % name)
+        except LockdownError:
+            for name in reversed(locked):
+                self._run(["usermod", "-U", name])
+            raise
+        return locked
+
+    def close(self, user: str, password: str, undo: Undo) -> Tuple[Dict[str, Any], Dict[str, str], List[str]]:
+        """The block "credentials". Raises LockdownError while everything can still be put back
+        (the caller runs `undo`); when it returns, root is closed and nothing is put back any more.
+        Returns (what was applied, the services that must not run and why, the services whose
+        settings changed)."""
+        account = self._make_login(user, password, undo)
+        self._give_sudo(user, undo)
+        self._check_login(user, password)
+
+        forced: Dict[str, str] = {}
+        restart: List[str] = []
+        webui, https, changed = self.secure_webui(webui_pass_hash(password), undo)
+        if webui == "failed":
+            forced["web_ui"] = "no_password"
+        elif webui == "set" and not https:
+            forced["web_ui"] = "no_https"
+        if changed:
+            restart.append("web_ui")
+        nodered = self.secure_nodered(user, password, undo)
+        if nodered == "failed":
+            forced["node_red"] = "no_password"
+        elif nodered == "set":
+            restart.append("node_red")
+
+        root_ssh = self._close_root_ssh(undo)
+        self._check_login(user, password)  # once more, with everything as it will be
+        self._sync()  # the new login is on disk before the old ones go
+        closed = self._lock_default_logins()
+        self._sync()
+        # ── Root is closed. From here nothing fails the enrolment. ──
+        del undo[:]
+        _mine, retired = fleet_logins()
+        for name in retired:  # a login of an earlier enrolment under another name
+            entry = read_shadow(name)
+            if entry is not None and password_usable(entry[1]):
+                self._run(["usermod", "-L", name])
+        try:
+            with open(ROOT_KEYS_FILE, "r", encoding="utf-8", errors="replace") as f:
+                keys = sum(1 for line in f if line.strip() and not line.lstrip().startswith("#"))
+        except OSError:
+            keys = 0
+        root_entry = read_shadow("root")
+        return ({"account": account, "sudo": True, "logins_closed": closed,
+                 "root": {"password": "locked" if root_entry is None or not password_usable(root_entry[1]) else "open",
+                          "ssh": root_ssh, "keys": keys},
+                 "web_ui": webui, "node_red": nodered}, forced, restart)
+
+    # ── Services ──
+    def _unit_load(self, unit: str) -> str:
+        rc, out = self._run(["systemctl", "show", "--property=LoadState", "--value", unit])
+        return out.strip() if rc == 0 else ""
+
+    def _unit_on(self, unit: str) -> bool:
+        return (self._run(["systemctl", "is-enabled", "--quiet", unit])[0] == 0
+                or self._run(["systemctl", "is-active", "--quiet", unit])[0] == 0)
+
+    def _switch(self, unit: str, on: bool) -> bool:
+        ok = self._run(["systemctl", "enable" if on else "disable", "--now", unit], 90)[0] == 0
+        if not on and unit == "ssh.service" and self._unit_load(SSH_SOCKET_UNIT) == "loaded":
+            ok = self._run(["systemctl", "disable", "--now", SSH_SOCKET_UNIT], 90)[0] == 0 and ok
+        return ok
+
+    def apply_services(self, wanted: Optional[Dict[str, bool]], forced: Dict[str, str],
+                       restart: List[str]) -> Dict[str, Dict[str, str]]:
+        """Switch the services as the block "services" says (`wanted`; None without the block),
+        switch off what must not run (`forced`: name → why) and start again what runs with
+        settings that changed (`restart`). Never raises: what could not be done is in the answer."""
+        out: Dict[str, Dict[str, str]] = {}
+        for name, unit in SERVICES:
+            try:
+                reason = forced.get(name)
+                want = wanted[name] if wanted is not None else None
+                if want is None and reason is None:
+                    on: Optional[bool] = None
+                elif reason is not None and want is not True and not (want is None and self._unit_on(unit)):
+                    on, reason = want, None  # off already, or asked off anyway: nothing was forced
+                else:
+                    on = False if reason is not None else want
+                load = self._unit_load(unit) if on is not None or name in restart else ""
+                if on is not None:
+                    if load == "masked":  # somebody switched it off for good: off is off, on is not done
+                        out[name] = {"state": "failed" if on else "off", "reason": "masked"}
+                        continue
+                    if load != "loaded":
+                        out[name] = {"state": "not_installed"}
+                        continue
+                    out[name] = {"state": ("on" if on else "off") if self._switch(unit, on) else "failed"}
+                    if reason is not None:
+                        out[name]["reason"] = reason
+                if name in restart and load == "loaded" and on is not False:
+                    self._run(["systemctl", "try-restart", unit], 90)  # only when it runs
+            except Exception:
+                log.exception("Lock-down: the service %s", name)
+                out[name] = {"state": "failed"}
+        return out
 
 
 # ══ The local endpoint: HTTP ══════════════════════════════════════════════════════════════════════
@@ -2734,6 +3674,15 @@ class EndpointHandler(http.server.BaseHTTPRequestHandler):
             self.connection.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+
+    def _allow(self, seconds: float) -> None:
+        """Give this request another limit: an enrolment with a lock-down runs programs (useradd,
+        visudo, sshd, systemctl) and must be able to answer after them."""
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+        self._watchdog = threading.Timer(seconds, self._abort)
+        self._watchdog.daemon = True
+        self._watchdog.start()
 
     def finish(self) -> None:
         try:
@@ -2871,7 +3820,9 @@ class EndpointHandler(http.server.BaseHTTPRequestHandler):
         content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if content_type != "application/json":
             raise Refusal(415, "content_type", "The body must be JSON (Content-Type: application/json).")
-        info = endpoint.enrol(peer, parse_enrolment(self._body()))
+        enrolment = parse_enrolment(self._body())
+        self._allow(ENROLMENT_TIMEOUT)  # the body is in: what takes time now is this controller's own work
+        info = endpoint.enrol(peer, enrolment)
         self._after = endpoint.on_enrolled  # once the answer is out: start again with the new settings
         return 200, info, {}
 
@@ -3069,6 +4020,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         return supervisor.run()
     finally:
+        # A lock-down that is under way is finished or put back before go-deploy goes (systemd
+        # waits 90 s for a stop); the listener goes after it, so its answer can still be sent.
+        if not endpoint.wait_idle(60):
+            log.warning("An enrolment still runs: stopping without waiting for it any longer")
         stop.set()
 
 

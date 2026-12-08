@@ -266,7 +266,7 @@ class OtaAndStatusTests(TempDirTest):
                                         "hardware", "os", "ip", "modules", "ota", "pending"])
         self.assertEqual(status, {
             "platform": "linux", "app_id": "GS-QNE46V94", "version": "1.2.3", "local": False,
-            "agent": "1.7.0", "controller": "Moduline L4", "hardware": "Moduline IV V3.06",
+            "agent": "1.8.0", "controller": "Moduline L4", "hardware": "Moduline IV V3.06",
             "os": "bookworm", "ip": "192.168.1.13",
             "modules": [{"slot": 1, "article": "20200206", "sw": "2.2.0"}],
             "ota": {"target": "application", "state": "done", "version": "1.2.3",

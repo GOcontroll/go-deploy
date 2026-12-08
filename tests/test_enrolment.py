@@ -180,8 +180,8 @@ class BodyTests(unittest.TestCase):
         self.assertEqual((r.status, r.code, r.field), (400, "version", "v"))
 
     def test_an_unknown_field_is_refused_never_ignored(self):
-        for pointer, field in (("services", "services"), ("broker__username", "broker.username"),
-                               ("apt__password", "apt.password"), ("credentials", "credentials")):
+        for pointer, field in (("lockdown", "lockdown"), ("broker__username", "broker.username"),
+                               ("apt__password", "apt.password"), ("firewall", "firewall")):
             r = refusal(raw(**{pointer: {"ssh": False}}))
             self.assertEqual((r.status, r.code, r.field), (400, "unknown_field", field))
         # A name that could be anything comes back harmless and short.
@@ -653,7 +653,7 @@ class InfoTests(Controller):
         info = self.endpoint.info()
         self.assertEqual(list(info), ["server", "controller", "application", "fleet", "system"])
         self.assertEqual(info["server"], {"name": "go-deploy", "version": gd.VERSION, "api": 3,
-                                          "enrolment": {"v": 1, "blocks": ["broker", "apt"]}})
+                                          "enrolment": {"v": 1, "blocks": ["broker", "apt", "services", "credentials", "variables"]}})
         self.assertEqual({k: info["controller"][k] for k in ("platform", "hardware", "serial")},
                          {"platform": "Moduline L4", "hardware": "Moduline IV V3.06", "serial": SERIAL})
         self.assertIsInstance(info["controller"]["hostname"], str)
