@@ -178,10 +178,10 @@ class ProtocolTests(unittest.TestCase):
 
     def test_status_json(self):
         self.assertEqual(gd.legacy_status_json("running", "1.2.3", "APP"),
-                         '{"status": "running", "version": "1.2.3", "app_id": "APP", "agent_version": "1.6.0"}')
+                         '{"status": "running", "version": "1.2.3", "app_id": "APP", "agent_version": "1.7.0"}')
         self.assertEqual(gd.legacy_status_json("failed", "1.2.3", "APP", "Download mislukt: x"),
                          '{"status": "failed", "version": "1.2.3", "app_id": "APP", '
-                         '"agent_version": "1.6.0", "error": "Download mislukt: x"}')
+                         '"agent_version": "1.7.0", "error": "Download mislukt: x"}')
 
     def test_version_check(self):
         for ok in ("1.2.3", "v12", 3):
@@ -224,7 +224,7 @@ class LegacyAgentTests(unittest.TestCase):
         self.assertEqual(self.client.subscribed, [[("gocontroll/D1AE-B001-B001-A001/cmd/update", 1),
                                                    ("gocontroll/D1AE-B001-B001-A001/cmd/tunnel", 1)]])
         self.assertIn(("gocontroll/D1AE-B001-B001-A001/status/update",
-                       '{"status": "running", "version": "1.2.3", "app_id": "APP", "agent_version": "1.6.0"}',
+                       '{"status": "running", "version": "1.2.3", "app_id": "APP", "agent_version": "1.7.0"}',
                        1, True), self.client.published)
         self.assertFalse(any(t.endswith("/status/online") for t, *_ in self.client.published))
 

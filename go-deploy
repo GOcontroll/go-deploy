@@ -1,23 +1,32 @@
 #!/usr/bin/env python3
-"""go-deploy: the update agent of a GOcontroll Moduline Linux controller (L4, M1, HMI1).
+"""go-deploy: the deployment service of a GOcontroll Moduline Linux controller (L4, M1, HMI1).
 
-Two modes, chosen by the config file (/etc/go-deploy/go-deploy.conf):
+It runs on every controller, also on a blank one, and serves a local HTTP endpoint (port 8002) the
+station Fleet of the GOcontroll Suite reaches over Ethernet: GET /info, POST /fleet/nonce,
+POST /fleet (the enrolment, guarded by the configuration password) and POST /application/start
+and /stop. What it does beside that the config file decides (/etc/go-deploy/go-deploy.conf):
 
+blank   no config file. The endpoint only: no broker, nothing is installed.
 legacy  no [apt] section. The Moduline dashboard: a tarball, a version manifest and post-install.sh,
         commanded over the dashboard's MQTT broker. The protocol is the one of go-deploy 1.4.
-fleet   an [apt] section (written by go-upload-server's POST /fleet). The fleet of a GOcontroll Suite
-        project: TLS to the project's broker, and the application only as the Debian package
-        gocontroll-application from the project's signed apt repository.
+fleet   an [apt] section (written by POST /fleet). The fleet of a GOcontroll Suite project: TLS to
+        the project's broker, and the application only as the Debian package gocontroll-application
+        from the project's signed apt repository.
 
-Everything that decides something (config, commands, status, archives, apt command lines) is a
-plain function without MQTT, so it is tested without paho and without root (see tests/).
+Everything that decides something (config, commands, status, archives, apt command lines, the
+enrolment and its proof) is a plain function or class without MQTT, so it is tested without paho
+and without root (see tests/).
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import configparser
 import copy
 import hashlib
+import hmac
+import http.server
 import ipaddress
 import json
 import logging
@@ -25,8 +34,11 @@ import os
 import posixpath
 import queue
 import re
+import secrets
 import shutil
 import signal
+import socket
+import socketserver
 import ssl
 import stat
 import subprocess
@@ -45,7 +57,7 @@ try:
 except ImportError:  # main() refuses to start without it; the tests stub it
     mqtt = None  # type: ignore[assignment]
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
 # ── Files ─────────────────────────────────────────────────────────────────────────────────────────
 CONFIG_PATH = os.environ.get("GO_DEPLOY_CONFIG", "/etc/go-deploy/go-deploy.conf")
@@ -53,6 +65,14 @@ APP_STATE_FILE = "/etc/go-deploy/current-app.json"  # legacy: what the dashboard
 STATE_DIR = "/var/lib/go-deploy"
 OTA_FILE = STATE_DIR + "/ota.json"  # fleet: the last update this agent handled
 PENDING_FILE = STATE_DIR + "/pending.json"  # fleet: downloaded, installs at the next start
+CONFIG_PASSWORD_FILE = "/etc/go-deploy/config-password"  # the owner proof: 0600, root only
+ENROLMENT_OPEN_FILE = "/run/go-deploy-enrolment-open"  # root opened enrolment (go-deploy open-enrolment)
+APT_KEYRING_FILE = "/etc/apt/keyrings/gocontroll-fleet.gpg"
+APT_PREFERENCES_FILE = "/etc/apt/preferences.d/gocontroll-fleet"
+APT_AUTH_LEFTOVER = "/etc/apt/auth.conf.d/gocontroll-fleet.conf"  # the apt login of before 1.7.0
+ELF_FILE = "/usr/simulink/GOcontroll_Linux.elf"
+A2L_FILE = "/usr/simulink/GOcontroll_Linux.a2l"
+APPLICATION_SERVICE = "go-simulink"
 DPKG_STATUS_FILE = "/var/lib/dpkg/status"
 APP_SHARE_DIR = "/usr/share/gocontroll-application"
 MODULES_FILE = "/lib/firmware/gocontroll/modules.json"
@@ -67,6 +87,8 @@ TUNNEL_DEFAULT_DURATION = 3600  # safety timer for a tunnel that runs without on
 TUNNEL_MAX_DURATION = 24 * 3600
 STATUS_INTERVAL = 15 * 60
 PENDING_WAIT = 60  # seconds to wait for the broker before a pending install starts anyway
+PENDING_GRACE = 10  # seconds a pending install waits, once connected, for a cmd/cancel
+RECONNECT_PAUSE = 10  # seconds before the agent is started again when it ended by itself
 MAX_MESSAGE_BYTES = 256 * 1024
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 10000
@@ -81,10 +103,43 @@ LOG_TAIL = 4000
 DETAIL_LINES = 20  # ota.detail: the end of what a failed install said, for the fleet (since 1.6.0)
 DETAIL_LIMIT = 1000
 
+# ── The local endpoint (the station Fleet of the Suite, over Ethernet) ────────────────────────────
+HTTP_HOST = "0.0.0.0"
+HTTP_PORT = 8002  # 8001 is go-upload-server, 8743 go-provision, 5000 go-web-ui, 1880 Node-RED
+HTTP_API = 3  # go-upload-server said 1 and 2; 3: the enrolment is here, under the owner proof
+ENROLMENT_VERSION = 1  # "v" of the body of POST /fleet
+ENROLMENT_BLOCKS = ("broker", "apt")  # the blocks of that body this go-deploy knows
+HTTP_ORIGINS = ("https://suite.gocontroll.tools", "https://suite.gocontroll.com")
+HTTP_MAX_BODY = 64 * 1024  # a key of 16 KiB is some 22 KiB of base64
+HTTP_MAX_KEY = 16 * 1024
+HTTP_SOCKET_TIMEOUT = 10  # seconds without a byte
+HTTP_REQUEST_TIMEOUT = 30  # seconds for a whole request, whatever it does
+HTTP_MAX_CONNECTIONS = 16
+NONCE_BYTES = 16
+NONCE_LIFETIME = 120  # seconds
+NONCE_PEERS = 32  # nonces kept, one per address that asked
+PROOF_FREE = 5  # wrong proofs of one address before it has to wait
+PROOF_WAIT = 30  # seconds after the fifth; doubles with every wrong proof after it
+PROOF_WAIT_MAX = 900
+PROOF_PEERS = 256
+PROOF_BURST = 10  # proofs checked at once, of all addresses together
+PROOF_RATE = 1.0  # and per second after that
+ENROLMENT_OPEN_LIFETIME = 30 * 60  # seconds `go-deploy open-enrolment` lasts
+
 # ── Validation (re.fullmatch everywhere: "$" would let a trailing newline through, \d any digit) ──
 RE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")  # serial and App ID, as POST /fleet
 RE_HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
-RE_VERSION = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}")
+# A release: x.y.z, or a release candidate x.y.z-rc1 to -rc99 (at most 16 characters, what an S1 keeps).
+RE_VERSION = re.compile(r"([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(?:-rc([1-9][0-9]?))?")
+RE_DEB_RELEASE = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:~rc[1-9][0-9]?)?")
+RE_LOWER_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")  # an apt suite, an apt component
+RE_BROKER_PASSWORD = re.compile(r"[0-9a-f]{32}")
+RE_APT_URL = re.compile(r"https://([a-z0-9.-]{1,253})(?::[0-9]{1,5})?/[A-Za-z0-9._~/-]{0,512}")
+# newConfigPassword of the Suite: 20 characters without the look-alikes I, O, l, 0 and 1
+RE_CONFIG_PASSWORD = re.compile(r"[A-HJ-NP-Za-km-z2-9]{20}")
+RE_NONCE = re.compile(r"[0-9a-f]{%d}" % (2 * NONCE_BYTES))
+RE_PROOF = re.compile(r"[0-9a-f]{64}")
+RE_ORIGIN_LOCAL = re.compile(r"http://(localhost|127\.0\.0\.1)(:[0-9]{1,5})?")
 RE_NUMERIC_VERSION = re.compile(r"[0-9]{1,9}(\.[0-9]{1,9}){0,7}")
 RE_REQ = re.compile(r"[A-Za-z0-9_-]{1,40}")
 RE_DEB_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]{1,63}")
@@ -96,8 +151,9 @@ RE_APT_PROGRESS = re.compile(r"(Reading package lists|Building dependency tree|R
                              r"|Preparing to unpack|Unpacking |Selecting previously unselected|Need to get|After this operation"
                              r"|Get:[0-9]|Fetched |[0-9]+ upgraded, |WARNING: apt does not have a stable CLI)")
 
-OTA_STATES = ("downloading", "pending", "flashing", "done", "failed", "rejected")
-OTA_REASONS = ("busy", "invalid", "package", "download", "signature", "install", "downgrade")
+OTA_STATES = ("downloading", "pending", "flashing", "done", "failed", "rejected", "cancelled")
+OTA_REASONS = ("busy", "invalid", "package", "download", "signature", "install", "downgrade",
+               "dependency")
 INSTALLED_STATES = ("install ok installed", "hold ok installed")
 
 ONLINE_TRUE = '{"online":true}'
@@ -883,10 +939,56 @@ def parse_ping(raw: bytes) -> Optional[str]:
     return req if isinstance(req, str) and RE_REQ.fullmatch(req) else None
 
 
+def parse_cancel(raw: bytes) -> Optional[Dict[str, Optional[str]]]:
+    """cmd/cancel of the fleet: exactly {req} or {req, version}. None when it is anything else."""
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict) or "req" not in payload or not set(payload) <= {"req", "version"}:
+        return None
+    req, version = payload.get("req"), payload.get("version")
+    if not (isinstance(req, str) and RE_REQ.fullmatch(req)):
+        return None
+    if "version" in payload and not (isinstance(version, str) and RE_VERSION.fullmatch(version)):
+        return None
+    return {"req": req, "version": version}
+
+
+# ── Versions ──────────────────────────────────────────────────────────────────────────────────────
+# A release is named as the Suite names it everywhere but in dpkg and apt: 1.3.0, and 1.3.0-rc1 for
+# a release candidate. Its Debian package is 1.3.0~rc1 (Debian sorts "-rc1" above 1.3.0, a "~"
+# below). Only deb_version and release_version know that: they stand between go-deploy and dpkg/apt.
+
+def deb_version(version: str) -> str:
+    """The version of the Debian package of a release: 1.3.0-rc1 → 1.3.0~rc1. Anything else as it is."""
+    return version.replace("-rc", "~rc") if RE_VERSION.fullmatch(version) else version
+
+
+def release_version(version: Optional[str]) -> Optional[str]:
+    """The release a Debian package version is: 1.3.0~rc1 → 1.3.0-rc1. Anything else as it is."""
+    if version is not None and RE_DEB_RELEASE.fullmatch(version):
+        return version.replace("~rc", "-rc")
+    return version
+
+
+def _release_key(version: str) -> Optional[Tuple[int, int, int, int]]:
+    m = RE_VERSION.fullmatch(version)
+    if not m:
+        return None
+    # A release candidate comes before its release: 1.3.0-rc1 < 1.3.0-rc2 < 1.3.0.
+    return int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)) if m.group(4) else 1000
+
+
 def compare_versions(a: str, b: str, runner: Callable[..., Tuple[int, str]] = None) -> int:
-    """-1, 0 or 1 as Debian orders versions. Raises ValueError when they cannot be compared."""
+    """-1, 0 or 1 for two versions as the Suite names them (1.3.0-rc1 < 1.3.0). What is not a
+    release is ordered as Debian orders it. Raises ValueError when they cannot be compared."""
     if a == b:
         return 0
+    ka, kb = _release_key(a), _release_key(b)
+    if ka is not None and kb is not None:
+        return (ka > kb) - (ka < kb)
+    a, b = deb_version(a), deb_version(b)
     if RE_NUMERIC_VERSION.fullmatch(a) and RE_NUMERIC_VERSION.fullmatch(b):
         ta = tuple(int(x) for x in a.split("."))
         tb = tuple(int(x) for x in b.split("."))
@@ -910,6 +1012,8 @@ def compare_versions(a: str, b: str, runner: Callable[..., Tuple[int, str]] = No
 SIGNATURE_MARKERS = ("NO_PUBKEY", "not signed", "BADSIG", "is not valid", "EXPKEYSIG",
                      "REVKEYSIG", "signatures were invalid", "signature verification")
 APT_LOCK_MARKERS = ("Could not get lock", "Unable to lock", "Unable to acquire the dpkg frontend lock")
+DEPENDENCY_MARKERS = ("unmet dependencies", "Unable to correct problems", "is not installable",
+                      "is not going to be installed", "but it is not installed")
 
 
 def apt_update_command(sources_list: str) -> List[str]:
@@ -920,31 +1024,52 @@ def apt_update_command(sources_list: str) -> List[str]:
             "-o", "APT::Get::List-Cleanup=0"]
 
 
+def apt_update_all_command() -> List[str]:
+    """apt-get update of every source: for a release that depends on other packages."""
+    return ["apt-get", "update"]
+
+
+def apt_show_command(package: str, version: str) -> List[str]:
+    return ["apt-cache", "show", "--no-all-versions", "%s=%s" % (package, deb_version(version))]
+
+
+def package_depends(show_output: str) -> bool:
+    """Whether what `apt-cache show` printed of a package names a dependency."""
+    for line in show_output.splitlines():
+        key, sep, value = line.partition(":")
+        if sep and key in ("Depends", "Pre-Depends") and value.strip():
+            return True
+    return False
+
+
 def apt_download_command(package: str, version: str, allow_downgrades: bool = False,
                          reinstall: bool = False) -> List[str]:
-    cmd = ["apt-get", "-y", "-o", "DPkg::Lock::Timeout=%d" % APT_LOCK_TIMEOUT, "--download-only"]
+    """`version` as the Suite names it; apt gets the version of the Debian package."""
+    cmd = ["apt-get", "-y", "-o", "DPkg::Lock::Timeout=%d" % APT_LOCK_TIMEOUT,
+           "--no-install-recommends", "--download-only"]
     if allow_downgrades:
         cmd.append("--allow-downgrades")
     if reinstall:
         cmd.append("--reinstall")
-    return cmd + ["install", "%s=%s" % (package, version)]
+    return cmd + ["install", "%s=%s" % (package, deb_version(version))]
 
 
 def apt_install_command(package: str, version: str, allow_downgrades: bool = False,
                         no_download: bool = False, reinstall: bool = False) -> List[str]:
-    """Install exactly this version; --no-remove: a release never removes another package."""
+    """Install exactly this version; --no-remove: a release never removes another package, and
+    --no-install-recommends: of what it depends on, nothing more than it needs."""
     cmd = ["apt-get", "-y",
            "-o", "Dpkg::Options::=--force-confdef",
            "-o", "Dpkg::Options::=--force-confold",
            "-o", "DPkg::Lock::Timeout=%d" % APT_LOCK_TIMEOUT,
-           "--no-remove"]
+           "--no-remove", "--no-install-recommends"]
     if allow_downgrades:
         cmd.append("--allow-downgrades")
     if no_download:
         cmd.append("--no-download")
     if reinstall:
         cmd.append("--reinstall")
-    return cmd + ["install", "%s=%s" % (package, version)]
+    return cmd + ["install", "%s=%s" % (package, deb_version(version))]
 
 
 def apt_environment() -> Dict[str, str]:
@@ -1006,12 +1131,29 @@ class Apt:
             log.error("apt-get update of the fleet source failed (%s):\n%s", reason, tail(out))
         return reason
 
-    def download(self, version: str, allow_downgrades: bool, reinstall: bool) -> bool:
+    def depends(self, version: str) -> Optional[bool]:
+        """Whether this release depends on other packages; None when apt cannot say."""
+        rc, out = self._runner(apt_show_command(self.package, version), 60, apt_environment())
+        return package_depends(out) if rc == 0 else None
+
+    def update_others(self) -> Optional[str]:
+        """Refresh every apt source, so a dependency of a release resolves against current lists.
+        Returns None, or in one line why it did not work: that never stops an update by itself (a
+        dependency that cannot be met then fails the download, and says so)."""
+        rc, out = self._run(apt_update_all_command(), APT_UPDATE_TIMEOUT)
+        if classify_apt_update(rc, out) is None:
+            return None
+        log.warning("apt-get update of the other sources failed:\n%s", tail(out))
+        lines = [line.strip() for line in out.splitlines() if line.strip().startswith(("E:", "W:", "Err:"))]
+        why = printable(lines[-1] if lines else "apt-get update failed", 200)
+        return "The other apt sources could not be refreshed: " + why
+
+    def download(self, version: str, allow_downgrades: bool, reinstall: bool) -> Tuple[bool, str]:
         rc, out = self._run(apt_download_command(self.package, version, allow_downgrades, reinstall),
                             APT_INSTALL_TIMEOUT)
         if rc != 0:
             log.error("Downloading %s %s failed:\n%s", self.package, version, tail(out))
-        return rc == 0
+        return rc == 0, out
 
     def install(self, version: str, allow_downgrades: bool = False, no_download: bool = False,
                 reinstall: bool = False) -> Tuple[bool, str]:
@@ -1048,9 +1190,10 @@ def dpkg_package_state(package: str, status_file: str) -> Tuple[Optional[str], O
 
 
 def dpkg_installed_version(package: str, status_file: str) -> Optional[str]:
+    """The installed release, as the Suite names it (1.3.0-rc1 for the package 1.3.0~rc1)."""
     state, version = dpkg_package_state(package, status_file)
     if state in INSTALLED_STATES and version and legacy_version_ok(version):
-        return version
+        return release_version(version)
     return None
 
 
@@ -1245,10 +1388,12 @@ def load_pending(path: str) -> Optional[Dict[str, str]]:
 
 def build_status(app_id: str, package: str, *, dpkg_status: str, share_dir: str,
                  modules_file: str, os_release: str, devicetree: str, ota_file: str,
+                 pending_file: Optional[str] = None,
                  ip_reader: Callable[[], Optional[str]] = read_ipv4,
                  root: str = "") -> Dict[str, Any]:
     """status/update of the fleet (§2.2), from files only (and `ip -j addr`)."""
     version = dpkg_installed_version(package, dpkg_status)
+    pending = load_pending(pending_file) if pending_file and os.path.exists(pending_file) else None
     return {
         "platform": "linux",
         "app_id": app_id,
@@ -1261,6 +1406,7 @@ def build_status(app_id: str, package: str, *, dpkg_status: str, share_dir: str,
         "ip": ip_reader(),
         "modules": read_modules(modules_file),
         "ota": load_ota(ota_file),
+        "pending": pending["version"] if pending else None,
     }
 
 
@@ -1305,6 +1451,7 @@ class BaseAgent:
         self.status_tunnel_topic = base + "/status/tunnel"
         self._busy = threading.Lock()
         self._stop = threading.Event()
+        self.terminated = False  # stopped by a signal (not for new settings)
         self._tunnel_timer: Optional[threading.Timer] = None
         self._tunnel_deadline: Optional[float] = None
 
@@ -1470,7 +1617,11 @@ class BaseAgent:
     def stop(self) -> None:
         self._stop.set()
 
-    def run(self) -> None:
+    def busy(self) -> bool:
+        """An update runs (or waits to be installed at this start)."""
+        return self._busy.locked()
+
+    def run(self, signals: bool = True) -> None:
         log.info("go-deploy v%s gestart (%s mode) — serial=%s app_id=%s broker=%s:%d tls=%s",
                  VERSION, self.mode, self.serial, self.app_id, self.broker, self.port,
                  "yes" if self.cfg.tls else "no")
@@ -1479,10 +1630,12 @@ class BaseAgent:
 
         def _signal(sig, _frame) -> None:
             log.info("Signaal %d ontvangen — afsluiten", sig)
+            self.terminated = True
             self.stop()
 
-        signal.signal(signal.SIGTERM, _signal)
-        signal.signal(signal.SIGINT, _signal)
+        if signals:  # the Supervisor has its own
+            signal.signal(signal.SIGTERM, _signal)
+            signal.signal(signal.SIGINT, _signal)
 
         self._before_connect()
         self.client.connect_async(self.broker, self.port, keepalive=60)
@@ -1571,8 +1724,15 @@ class FleetAgent(BaseAgent):
         base = "%s/%s" % (cfg.prefix, cfg.serial)
         self.online_topic = base + "/status/online"
         self.cmd_ping_topic = base + "/cmd/ping"
+        self.cmd_cancel_topic = base + "/cmd/cancel"
         self.apt = apt or Apt(cfg.apt_package, cfg.apt_list)
         self._connected = threading.Event()
+        # cmd/cancel: what it may still stop, and whether it did (all under _pending_lock)
+        self._pending_lock = threading.Lock()
+        self._current: Optional[Dict[str, str]] = None  # the cmd/update that is being handled
+        self._cancel_current = False  # it was cancelled: it does not become pending
+        self._installing_pending = False  # the pending update is being installed: too late
+        self._cancelled = threading.Event()  # a pending update was dropped
         self._status_lock = threading.Lock()
         self._status_requests: "queue.Queue[Tuple[Optional[str], Optional[dict]]]" = queue.Queue()
         self._last_status: Optional[float] = None
@@ -1583,7 +1743,7 @@ class FleetAgent(BaseAgent):
         return build_status(self.app_id, self.cfg.apt_package, dpkg_status=DPKG_STATUS_FILE,
                             share_dir=APP_SHARE_DIR, modules_file=MODULES_FILE,
                             os_release=OS_RELEASE_FILE, devicetree=DEVICETREE_DIR, ota_file=OTA_FILE,
-                            ip_reader=read_ipv4)
+                            pending_file=PENDING_FILE, ip_reader=read_ipv4)
 
     def publish_status(self, req: Optional[str] = None, ota: Optional[dict] = None) -> bool:
         """status/update, QoS 1, not retained (a retained one would be a replay to the Suite)."""
@@ -1635,7 +1795,8 @@ class FleetAgent(BaseAgent):
             return
         log.info("Connected to %s:%d", self.broker, self.port)
         client.publish(self.online_topic, ONLINE_TRUE, qos=1, retain=True)
-        client.subscribe([(self.cmd_topic, 1), (self.cmd_ping_topic, 1), (self.cmd_tunnel_topic, 1)])
+        client.subscribe([(self.cmd_topic, 1), (self.cmd_ping_topic, 1), (self.cmd_cancel_topic, 1),
+                          (self.cmd_tunnel_topic, 1)])
         self._connected.set()
         self._status_requests.put((None, None))
         self._sync_tunnel_state(client)
@@ -1655,6 +1816,15 @@ class FleetAgent(BaseAgent):
             self._handle_update(msg.payload)
         elif msg.topic == self.cmd_ping_topic:
             self._status_requests.put((parse_ping(msg.payload), None))
+        elif msg.topic == self.cmd_cancel_topic:
+            if getattr(msg, "retain", False):
+                log.warning("Retained cmd/cancel ignored: a command is never replayed")
+                return
+            cancel = parse_cancel(msg.payload)
+            if cancel is None:
+                log.warning("cmd/cancel ignored: it is not {req} or {req, version}")
+                return
+            self.cancel(cancel["req"], cancel["version"])
         elif msg.topic == self.cmd_tunnel_topic:
             self._handle_tunnel(client, msg)
 
@@ -1672,6 +1842,43 @@ class FleetAgent(BaseAgent):
         except Exception:
             self._busy.release()
             raise
+
+    # ── Cancel ──
+    def cancel(self, req: str, version: Optional[str] = None) -> bool:
+        """cmd/cancel: drop the update that waits to be installed (pending.json), or the one that is
+        still downloading for that. With `version` only an update to that version. An install that
+        runs is never stopped. Always answered with a status that carries `req`; True when an
+        update was dropped (the status then says `cancelled`, or will when the download ends)."""
+        dropped: Optional[Dict[str, str]] = None
+        stopping = False
+        with self._pending_lock:
+            current = self._current
+            if self._installing_pending:
+                pass
+            elif os.path.exists(PENDING_FILE):
+                pending = load_pending(PENDING_FILE)
+                if pending is None or version in (None, pending["version"]):
+                    remove_file(PENDING_FILE)
+                    dropped = pending
+                    self._cancelled.set()
+            elif current is not None and current["install"] == "boot" and version in (None, current["version"]):
+                self._cancel_current = stopping = True
+        if dropped is not None:
+            log.info("Update %s (req %s) cancelled by cmd/cancel (req %s)", dropped["version"], dropped["req"], req)
+            try:
+                write_json_atomic(OTA_FILE, ota_record("cancelled", dropped["version"], dropped["req"], "boot"))
+            except OSError as exc:
+                log.error("Cannot write %s: %s", OTA_FILE, exc)
+        elif stopping:
+            log.info("The download of %s is cancelled by cmd/cancel (req %s)", current["version"], req)
+        else:
+            log.info("cmd/cancel (req %s): no update waits%s", req, " for %s" % version if version else "")
+        self._status_requests.put((req, None))
+        return dropped is not None or stopping
+
+    def _take_cancel(self) -> bool:
+        with self._pending_lock:
+            return self._cancel_current
 
     # ── Updates ──
     def _compare(self, version: str, installed: Optional[str]) -> int:
@@ -1696,33 +1903,59 @@ class FleetAgent(BaseAgent):
 
     def do_update(self, cmd: Dict[str, str]) -> None:
         """One cmd/update (the caller holds the busy lock). Runs nothing the command names."""
+        with self._pending_lock:
+            self._current, self._cancel_current = cmd, False
+        try:
+            self._do_update(cmd)
+        finally:
+            with self._pending_lock:
+                self._current, self._cancel_current = None, False
+
+    def _do_update(self, cmd: Dict[str, str]) -> None:
         version, req, install = cmd["version"], cmd["req"], cmd["install"]
         installed = dpkg_installed_version(self.cfg.apt_package, DPKG_STATUS_FILE)
         order = self._compare(version, installed)
         if install == "boot" and order < 0:
             self._set_ota("rejected", version, req, install, "downgrade")
             return
-        if os.path.exists(PENDING_FILE):
-            log.info("A pending update is replaced by %s (req %s)", version, req)
-            remove_file(PENDING_FILE)
+        with self._pending_lock:
+            if os.path.exists(PENDING_FILE):
+                log.info("A pending update is replaced by %s (req %s)", version, req)
+                remove_file(PENDING_FILE)
         self._set_ota("downloading", version, req, install)
         reason = self.apt.update()
         if reason:
             self._set_ota("failed", version, req, install, reason)
             return
+        # A release that depends on other packages: their sources are refreshed too, so the
+        # dependency resolves against current lists. A release without one leaves them alone.
+        note = self.apt.update_others() if self.apt.depends(version) is not False else None
+        if self._take_cancel():
+            self._set_ota("cancelled", version, req, install)
+            return
         allow_downgrades = install == "now" and order < 0
         reinstall = order == 0  # the same version again puts the package's files back
-        if not self.apt.download(version, allow_downgrades, reinstall):
-            self._set_ota("failed", version, req, install, "download")
+        ok, output = self.apt.download(version, allow_downgrades, reinstall)
+        if not ok:
+            if any(marker in output for marker in DEPENDENCY_MARKERS):
+                detail = "\n".join(part for part in (note, install_detail(output)) if part)
+                self._set_ota("failed", version, req, install, "dependency", detail[-DETAIL_LIMIT:] or None)
+            else:
+                self._set_ota("failed", version, req, install, "download")
             return
         if install == "boot":
-            try:
-                write_json_atomic(PENDING_FILE, {"version": version, "req": req})
-            except OSError as exc:
-                log.error("Cannot write %s: %s", PENDING_FILE, exc)
+            with self._pending_lock:
+                cancelled = self._cancel_current
+                if not cancelled:
+                    try:
+                        write_json_atomic(PENDING_FILE, {"version": version, "req": req})
+                    except OSError as exc:
+                        log.error("Cannot write %s: %s", PENDING_FILE, exc)
+                        cancelled = None
+            if cancelled is None:
                 self._set_ota("failed", version, req, install, "download")
-                return
-            self._set_ota("pending", version, req, install)
+            else:
+                self._set_ota("cancelled" if cancelled else "pending", version, req, install)
             return
         self._install(version, req, install, installed, allow_downgrades, reinstall, False)
 
@@ -1751,6 +1984,7 @@ class FleetAgent(BaseAgent):
             log.warning("No version of %s was installed before: nothing to put back", package)
             return
         state, current = dpkg_package_state(package, DPKG_STATUS_FILE)
+        current = release_version(current)
         if state in INSTALLED_STATES and current == previous:
             log.info("%s %s is still installed: nothing to put back", package, previous)
             return
@@ -1762,20 +1996,31 @@ class FleetAgent(BaseAgent):
         else:
             log.error("Rollback to %s %s failed:\n%s", package, previous, tail(output))
 
-    def install_pending(self, wait: float = PENDING_WAIT) -> None:
+    def install_pending(self, wait: float = PENDING_WAIT, grace: float = PENDING_GRACE) -> None:
         """At the start: install what `install: boot` downloaded, from the cache, then forget it.
 
-        The caller holds the busy lock: a cmd/update that comes meanwhile is rejected as busy.
+        Once the broker is connected the status says what waits (`pending`), and the install waits
+        `grace` seconds more: a cmd/cancel in that time drops it (the fleet unticked *Update
+        automatically* while the controller was off). The caller holds the busy lock: a cmd/update
+        that comes meanwhile is rejected as busy.
         """
         try:
-            pending = load_pending(PENDING_FILE)
-            if pending is None:
+            if load_pending(PENDING_FILE) is None:
                 log.warning("%s is not a pending update: removed", PENDING_FILE)
                 return
-            if not self._connected.wait(wait):
+            if self._connected.wait(wait):
+                if not self._stop.is_set():
+                    self._cancelled.wait(grace)
+            else:
                 log.info("No broker after %d s: installing the pending update anyway", wait)
             if self._stop.is_set():
                 return
+            with self._pending_lock:
+                pending = load_pending(PENDING_FILE)
+                if pending is None:
+                    log.info("The pending update was cancelled: nothing to install")
+                    return
+                self._installing_pending = True
             version, req = pending["version"], pending["req"]
             installed = dpkg_installed_version(self.cfg.apt_package, DPKG_STATUS_FILE)
             order = self._compare(version, installed)
@@ -1787,8 +2032,10 @@ class FleetAgent(BaseAgent):
         except Exception:
             log.exception("Pending update stopped by an unexpected error")
         finally:
-            if not self._stop.is_set():
-                remove_file(PENDING_FILE)
+            with self._pending_lock:
+                self._installing_pending = False
+                if not self._stop.is_set():
+                    remove_file(PENDING_FILE)
 
     def _pending_worker(self) -> None:
         try:
@@ -1829,20 +2076,1000 @@ class FleetAgent(BaseAgent):
         self.client.loop_stop()
 
 
+# ══ The local endpoint: enrolment ═════════════════════════════════════════════════════════════════
+#
+# The station Fleet of the GOcontroll Suite reaches this over Ethernet, from a page in a browser.
+# go-deploy is root and whoever is on the network can send anything, so: every field is held to a
+# pattern that leaves no room for a newline, a blank or a quote (a value can never start a line of
+# its own in a file it goes into), no path is made from what was sent, and an enrolment is taken
+# only from who proves to own the controller (README, *The owner proof*).
+
+class Refusal(Exception):
+    """A request that is refused: the HTTP status, a code for the page and a sentence for a person.
+    The message never holds a password, a proof or a nonce."""
+
+    def __init__(self, status: int, code: str, message: str, field: Optional[str] = None,
+                 retry_after: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.field = field
+        self.retry_after = retry_after
+
+    def body(self) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"error": self.code, "message": self.message}
+        if self.field:
+            body["field"] = self.field
+        if self.retry_after:
+            body["retry_after"] = self.retry_after
+        return body
+
+
+class Enrolment:
+    """The body of POST /fleet, checked (parse_enrolment). It holds passwords: never logged."""
+
+    __slots__ = ("serial", "app_id", "broker_host", "broker_port", "broker_password", "apt_url",
+                 "apt_host", "apt_suite", "apt_component", "apt_key", "config_password", "proof")
+
+    def __repr__(self) -> str:
+        return "Enrolment(serial=%r, app_id=%r)" % (self.serial, self.app_id)
+
+
+def _invalid(field: str, what: str) -> Refusal:
+    return Refusal(400, "invalid", "%s %s" % (field, what), field=field)
+
+
+def _json_object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("a key twice")  # two parsers could each take another one
+        out[key] = value
+    return out
+
+
+def _json_constant(name: str) -> Any:
+    raise ValueError("NaN and Infinity are not JSON")
+
+
+def _only(obj: Dict[str, Any], known: Tuple[str, ...], prefix: str) -> None:
+    """Refuse a field this go-deploy does not know: it is never silently ignored."""
+    for key in obj:
+        if key not in known:
+            raise Refusal(400, "unknown_field",
+                          "This go-deploy (%s) does not know the field %s: it takes nothing it does not "
+                          "apply." % (VERSION, printable(prefix + key, 60)), field=printable(prefix + key, 60))
+
+
+def _member(obj: Dict[str, Any], name: str, prefix: str) -> Any:
+    if name not in obj:
+        raise _invalid(prefix + name, "is missing")
+    return obj[name]
+
+
+def _text(obj: Dict[str, Any], name: str, prefix: str, pattern: "re.Pattern[str]", what: str) -> str:
+    value = _member(obj, name, prefix)
+    if not isinstance(value, str):
+        raise _invalid(prefix + name, "is not a string")
+    if not pattern.fullmatch(value):
+        raise _invalid(prefix + name, "is not " + what)
+    return value
+
+
+def _block(obj: Dict[str, Any], name: str, known: Tuple[str, ...]) -> Dict[str, Any]:
+    value = _member(obj, name, "")
+    if not isinstance(value, dict):
+        raise _invalid(name, "is not an object")
+    _only(value, known, name + ".")
+    return value
+
+
+_NAME = "1 to 32 letters, digits, '.', '_' or '-' that start with a letter or a digit"
+_LOWER_NAME = "1 to 32 lower-case letters, digits, '.', '_' or '-' that start with a letter or a digit"
+
+
+def parse_enrolment(raw: bytes) -> Enrolment:
+    """The body of POST /fleet, checked field by field; raises Refusal (400) with the reason."""
+    try:
+        body = json.loads(raw.decode("utf-8"), object_pairs_hook=_json_object,
+                          parse_constant=_json_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise Refusal(400, "json", "The body is not JSON (UTF-8, no key twice).")
+    if not isinstance(body, dict):
+        raise Refusal(400, "json", "The body is not a JSON object.")
+    version = _member(body, "v", "")
+    if type(version) is not int:
+        raise _invalid("v", "is not a whole number")
+    if version != ENROLMENT_VERSION:
+        raise Refusal(400, "version", "This go-deploy (%s) takes an enrolment of version %d, not %s."
+                      % (VERSION, ENROLMENT_VERSION, printable(version, 20)), field="v")
+    _only(body, ("v", "serial", "app_id", "broker", "apt", "config_password", "proof"), "")
+    broker = _block(body, "broker", ("host", "port", "password"))
+    apt = _block(body, "apt", ("url", "suite", "component", "key"))
+
+    e = Enrolment()
+    e.app_id = _text(body, "app_id", "", RE_NAME, _NAME)
+    e.serial = _text(body, "serial", "", RE_NAME, _NAME)
+    e.broker_host = _text(broker, "host", "broker.", RE_HOST, "a DNS name in lower case")
+    if len(e.broker_host) > 253 or _is_ip_address(e.broker_host):
+        raise _invalid("broker.host", "is not a DNS name in lower case")
+    port = _member(broker, "port", "broker.")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise _invalid("broker.port", "is not a whole number from 1 to 65535")
+    e.broker_port = port
+    e.broker_password = _text(broker, "password", "broker.", RE_BROKER_PASSWORD,
+                              "32 lower-case hexadecimal digits")
+
+    url_what = "an https:// URL of a DNS name, without a login, a query or blanks"
+    e.apt_url = _text(apt, "url", "apt.", RE_APT_URL, url_what)
+    authority, _slash, path = e.apt_url[len("https://"):].partition("/")
+    host, _colon, url_port = authority.partition(":")
+    segments = path.split("/")
+    if (not RE_HOST.fullmatch(host) or _is_ip_address(host) or (url_port and not 1 <= int(url_port) <= 65535)
+            or any(s in (".", "..") for s in segments) or "" in segments[:-1]):
+        raise _invalid("apt.url", "is not " + url_what)
+    e.apt_host = host
+    e.apt_suite = _text(apt, "suite", "apt.", RE_LOWER_NAME, _LOWER_NAME)
+    e.apt_component = _text(apt, "component", "apt.", RE_LOWER_NAME, _LOWER_NAME)
+    key = _member(apt, "key", "apt.")
+    if not isinstance(key, str):
+        raise _invalid("apt.key", "is not a string")
+    if len(key) > 4 * ((HTTP_MAX_KEY + 2) // 3):
+        raise _invalid("apt.key", "is longer than %d bytes" % HTTP_MAX_KEY)
+    try:
+        e.apt_key = base64.b64decode(key.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError):
+        raise _invalid("apt.key", "is not base64")
+    if not e.apt_key:
+        raise _invalid("apt.key", "is empty")
+    if len(e.apt_key) > HTTP_MAX_KEY:
+        raise _invalid("apt.key", "is longer than %d bytes" % HTTP_MAX_KEY)
+    if e.apt_key[0] not in (0x99, 0xC6):  # an OpenPGP public key packet, old or new format
+        raise _invalid("apt.key", "is not an OpenPGP public key (binary, not armoured)")
+
+    e.config_password = e.proof = None
+    if "config_password" in body:
+        e.config_password = _text(body, "config_password", "", RE_CONFIG_PASSWORD,
+                                  "20 characters of the Suite's alphabet (no I, O, l, 0 or 1)")
+    if "proof" in body:
+        e.proof = _text(body, "proof", "", RE_PROOF, "64 lower-case hexadecimal digits")
+    if e.config_password is not None and e.proof is not None:
+        raise _invalid("proof", "and config_password do not go together")
+    return e
+
+
+def enrolment_files(e: Enrolment) -> List[Tuple[str, int, bytes]]:
+    """What an enrolment writes, (path, mode, contents), in the order it is written: the pin and the
+    key before the source, so apt never sees the source without them; the settings of go-deploy
+    last, so the fleet is only found once apt is ready for it. Every path is a constant."""
+    pin = ("Package: *\nPin: origin \"%s\"\nPin-Priority: -1\n\n"
+           "Package: %s\nPin: origin \"%s\"\nPin-Priority: 100\n" % (e.apt_host, DEFAULT_APT_PACKAGE, e.apt_host))
+    source = "deb [arch=arm64 signed-by=%s] %s %s %s\n" % (APT_KEYRING_FILE, e.apt_url, e.apt_suite, e.apt_component)
+    conf = ("[mqtt]\nbroker = %s\nport = %d\ntls = yes\nusername = %s\npassword = %s\n\n"
+            "[agent]\nserial_number = %s\napp_id = %s\ntopic_prefix = gocontroll\n\n"
+            "[apt]\npackage = %s\nlist = %s\n"
+            % (e.broker_host, e.broker_port, e.serial, e.broker_password, e.serial, e.app_id,
+               DEFAULT_APT_PACKAGE, DEFAULT_APT_LIST))
+    return [(APT_PREFERENCES_FILE, 0o644, pin.encode("ascii")),
+            (APT_KEYRING_FILE, 0o644, e.apt_key),
+            (DEFAULT_APT_LIST, 0o644, source.encode("ascii")),
+            (CONFIG_PATH, 0o600, conf.encode("ascii"))]
+
+
+def _sync_directory(directory: str) -> None:
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return  # Windows (the tests)
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _write_temp(path: str, mode: int, data: bytes) -> str:
+    """A file next to `path` with an unpredictable name, its mode before anything is in it, on disk."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.chmod(tmp, mode)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        remove_file(tmp)
+        raise
+    return tmp
+
+
+def write_file_atomic(path: str, mode: int, data: bytes) -> None:
+    """Replace a file at once: a reader finds the old file or the new one, never a part."""
+    tmp = _write_temp(path, mode, data)
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        remove_file(tmp)
+        raise
+    _sync_directory(os.path.dirname(path))
+
+
+def write_file_new(path: str, mode: int, data: bytes) -> None:
+    """Make a file that is not there yet, whole or not at all; FileExistsError when it is there."""
+    tmp = _write_temp(path, mode, data)
+    try:
+        os.link(tmp, path)  # fails on an existing file, where a rename would replace it
+    finally:
+        remove_file(tmp)
+    _sync_directory(os.path.dirname(path))
+
+
+def read_config_password(path: str) -> Tuple[bool, Optional[str]]:
+    """(there is one, the password). A file that is there but is not a password of ours (not a
+    regular file, of another user, other contents) counts as a password nobody knows: the
+    controller is then not blank, and no proof passes."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, None
+    if not stat.S_ISREG(st.st_mode) or (_euid() == 0 and st.st_uid != 0):
+        return True, None
+    try:
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            os.chmod(path, 0o600)
+        with open(path, "rb") as f:
+            data = f.read(64)
+    except OSError:
+        return True, None
+    text = data.decode("ascii", "replace").strip()
+    return True, text if RE_CONFIG_PASSWORD.fullmatch(text) else None
+
+
+def config_proof(password: str, nonce: bytes) -> str:
+    """HMAC-SHA256(configuration password, nonce) in lower-case hex: configProof of the Suite."""
+    return hmac.new(password.encode("utf-8"), nonce, hashlib.sha256).hexdigest()
+
+
+def enrolment_opened(path: str, now: float) -> bool:
+    """Whether root opened enrolment here (`go-deploy open-enrolment`) less than half an hour ago."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or (_euid() == 0 and st.st_uid != 0):
+        return False
+    return 0 <= now - st.st_mtime <= ENROLMENT_OPEN_LIFETIME
+
+
+class ProofGuard:
+    """The limit on proofs. Per address: PROOF_FREE wrong ones in a row, then a wait that doubles
+    (30 s, 60 s, ... at most 15 minutes) until a right one. Of all addresses together: PROOF_BURST
+    at once and PROOF_RATE per second, so many addresses guess no faster than one. Nothing is kept
+    on disk and no wait is longer than 15 minutes: the owner is never locked out for good."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._peers: Dict[str, List[float]] = {}  # address → [wrong in a row, may try again at]
+        self._tokens = float(PROOF_BURST)
+        self._at: Optional[float] = None
+
+    def _wait(self, peer: str, now: float) -> int:
+        entry = self._peers.get(peer)
+        if entry is None or entry[1] <= now:
+            return 0
+        return max(1, int(entry[1] - now + 0.999))
+
+    def waiting(self, peer: str, now: float) -> int:
+        """Seconds this address has to wait before a proof of it is looked at; 0: none."""
+        with self._lock:
+            return self._wait(peer, now)
+
+    def admit(self, peer: str, now: float) -> int:
+        """Take the right to have one proof checked. 0, or the seconds to wait first."""
+        with self._lock:
+            wait = self._wait(peer, now)
+            if wait:
+                return wait
+            if self._at is not None:
+                self._tokens = min(float(PROOF_BURST), self._tokens + max(0.0, now - self._at) * PROOF_RATE)
+            self._at = now
+            if self._tokens < 1.0:
+                return max(1, int((1.0 - self._tokens) / PROOF_RATE + 0.999))
+            self._tokens -= 1.0
+            return 0
+
+    def failed(self, peer: str, now: float) -> None:
+        with self._lock:
+            entry = self._peers.setdefault(peer, [0, 0.0])
+            entry[0] += 1
+            if entry[0] >= PROOF_FREE:
+                entry[1] = now + min(PROOF_WAIT * 2 ** min(int(entry[0]) - PROOF_FREE, 10), PROOF_WAIT_MAX)
+            if len(self._peers) > PROOF_PEERS:  # forget who may try again soonest
+                del self._peers[min((p for p in self._peers if p != peer), key=lambda p: self._peers[p][1])]
+
+    def succeeded(self, peer: str) -> None:
+        with self._lock:
+            self._peers.pop(peer, None)
+
+
+def read_serial(runner: Callable[..., Tuple[int, str]] = run_command) -> Optional[str]:
+    """The serial number of this controller (`go-sn read`), or None."""
+    rc, out = runner(["go-sn", "read"], 5)
+    serial = out.strip() if rc == 0 else ""
+    return serial if RE_NAME.fullmatch(serial) else None
+
+
+def fleet_of_config(path: str) -> Tuple[str, Optional[str], Optional[str]]:
+    """(mode, App ID, broker as host:port) of the settings of go-deploy; never a password. The mode
+    is "blank" without a config file, "fleet" with an [apt] section, else "legacy"."""
+    if not os.path.isfile(path):
+        return "blank", None, None
+    parser = configparser.RawConfigParser()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            parser.read_file(f)
+    except (OSError, configparser.Error, UnicodeDecodeError):
+        return "legacy", None, None
+
+    def get(section: str, key: str) -> Optional[str]:
+        try:
+            value = parser.get(section, key).strip()
+        except configparser.Error:
+            return None
+        return printable(value, 255) or None
+
+    app_id, host, port = get("agent", "app_id"), get("mqtt", "broker"), get("mqtt", "port")
+    return ("fleet" if parser.has_section("apt") else "legacy", app_id,
+            "%s:%s" % (host, port) if host and port else None)
+
+
+def _file_info(path: str) -> Optional[Dict[str, Any]]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return {"size": st.st_size, "modified": max(0, int(st.st_mtime))} if stat.S_ISREG(st.st_mode) else None
+
+
+def a2l_facts(path: str) -> Tuple[Optional[str], Optional[int]]:
+    """(EPK, XCP port on TCP) the start of an A2L names; the rest of the file is not read."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64 * 1024).decode("utf-8", "replace")
+    except OSError:
+        return None, None
+    epk = re.search(r'^[ \t]*EPK[ \t]+"([^"\r\n]{0,255})"', head, re.MULTILINE)
+    port: Optional[int] = None
+    at = head.find("/begin XCP_ON_TCP_IP")
+    if at >= 0:
+        words = head[at + len("/begin XCP_ON_TCP_IP"):].split(None, 2)
+        if len(words) >= 2:
+            try:
+                number = int(words[1], 16) if words[1][:2].lower() == "0x" else int(words[1], 10)
+                port = number if 0 <= number <= 65535 else None
+            except ValueError:
+                port = None
+    return (printable(epk.group(1), 255) if epk else None), port
+
+
+class Endpoint:
+    """What the HTTP handler asks: what this controller is, a nonce, the enrolment, the application.
+
+    `busy` says whether an update runs (no enrolment meanwhile); `on_enrolled` is called after the
+    answer to an enrolment was sent (go-deploy then starts again with the new settings).
+    """
+
+    def __init__(self, *, runner: Callable[..., Tuple[int, str]] = run_command,
+                 clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
+                 busy: Callable[[], bool] = lambda: False,
+                 on_enrolled: Callable[[], Any] = lambda: None) -> None:
+        self._runner = runner
+        self._clock = clock
+        self._wall = wall
+        self._busy = busy
+        self.on_enrolled = on_enrolled
+        self.guard = ProofGuard()
+        self._enrolling = threading.Lock()
+        self._nonce_lock = threading.Lock()
+        self._nonces: Dict[str, Tuple[bytes, float]] = {}  # address → (nonce, good until)
+
+    # ── What this controller is ──
+    def enrolment_state(self) -> str:
+        """"proof": it has a configuration password, an enrolment needs the proof. "open": it is
+        blank (no password and no settings: a freshly flashed image), or root opened enrolment on
+        it; the first enrolment sets the password. "closed": it has settings but no password (set
+        up before 1.7.0, or by the Moduline dashboard): only root opens it."""
+        if read_config_password(CONFIG_PASSWORD_FILE)[0]:
+            return "proof"
+        if not os.path.lexists(CONFIG_PATH) or enrolment_opened(ENROLMENT_OPEN_FILE, self._wall()):
+            return "open"
+        return "closed"
+
+    def info(self) -> Dict[str, Any]:
+        mode, app_id, broker = fleet_of_config(CONFIG_PATH)
+        a2l = _file_info(A2L_FILE)
+        if a2l is not None:
+            a2l["epk"], a2l["xcp_port"] = a2l_facts(A2L_FILE)
+        try:
+            hostname: Optional[str] = printable(socket.gethostname(), 255) or None
+        except OSError:
+            hostname = None
+        return {
+            "server": {"name": "go-deploy", "version": VERSION, "api": HTTP_API,
+                       "enrolment": {"v": ENROLMENT_VERSION, "blocks": list(ENROLMENT_BLOCKS)}},
+            "controller": {"platform": read_text_value(DEVICETREE_DIR + "/platform"),
+                           "hardware": read_text_value(DEVICETREE_DIR + "/hardware"),
+                           "hostname": hostname, "serial": read_serial(self._runner)},
+            "application": {"running": self._runner(["systemctl", "is-active", "--quiet",
+                                                     APPLICATION_SERVICE], 5)[0] == 0,
+                            "elf": _file_info(ELF_FILE), "a2l": a2l},
+            "fleet": {"mode": mode, "app_id": app_id, "broker": broker, "agent": VERSION,
+                      "hasPassword": read_config_password(CONFIG_PASSWORD_FILE)[0],
+                      "enrolment": self.enrolment_state()},
+            "system": {"debian": os_codename(OS_RELEASE_FILE)},
+        }
+
+    def application(self, action: str) -> Dict[str, Any]:
+        if action not in ("start", "stop"):
+            raise Refusal(404, "not_found", "Not found.")
+        rc, _out = self._runner(["systemctl", action, APPLICATION_SERVICE], 30)
+        if rc != 0:
+            raise Refusal(500, "systemctl", "systemctl %s %s failed." % (action, APPLICATION_SERVICE))
+        return self.info()
+
+    # ── The owner proof ──
+    def nonce(self, peer: str) -> Dict[str, Any]:
+        """A fresh nonce for this address: 16 random bytes, good for one proof and for 120 s. One
+        per address (a new one replaces it), so another address cannot take this one away."""
+        if not read_config_password(CONFIG_PASSWORD_FILE)[0]:
+            raise Refusal(409, "no_password", "This controller has no configuration password: there is "
+                          "nothing to prove.")
+        now = self._clock()
+        wait = self.guard.waiting(peer, now)
+        if wait:
+            raise self._locked(wait)
+        serial = read_serial(self._runner)
+        if serial is None:
+            raise Refusal(409, "no_serial", "This controller has no serial number.")
+        value = secrets.token_bytes(NONCE_BYTES)
+        with self._nonce_lock:
+            for address in [a for a, (_n, until) in self._nonces.items() if until <= now]:
+                del self._nonces[address]
+            if peer not in self._nonces and len(self._nonces) >= NONCE_PEERS:
+                del self._nonces[min(self._nonces, key=lambda a: self._nonces[a][1])]
+            self._nonces[peer] = (value, now + NONCE_LIFETIME)
+        return {"serial": serial, "nonce": value.hex(), "expires_in": NONCE_LIFETIME}
+
+    @staticmethod
+    def _locked(wait: int) -> Refusal:
+        return Refusal(429, "locked", "Too many proofs. Try again in %d s." % wait, retry_after=wait)
+
+    def _prove(self, peer: str, password: Optional[str], proof: str) -> None:
+        now = self._clock()
+        with self._nonce_lock:
+            held = self._nonces.get(peer)
+            if held is not None and held[1] <= now:
+                del self._nonces[peer]
+                held = None
+        if held is None:
+            raise Refusal(409, "nonce", "Ask this controller for a nonce first (POST /fleet/nonce): there "
+                          "is none for this address, it was used, or it is older than %d s." % NONCE_LIFETIME)
+        wait = self.guard.admit(peer, now)
+        if wait:
+            raise self._locked(wait)
+        with self._nonce_lock:  # one proof per nonce, right or wrong
+            if self._nonces.get(peer) != held:
+                raise Refusal(409, "nonce", "This nonce was used. Ask for a new one.")
+            del self._nonces[peer]
+        # A password file that is not a password: no proof passes, and it takes as long to say so.
+        expected = config_proof(password if password is not None else secrets.token_hex(16), held[0])
+        if not (hmac.compare_digest(expected, proof) and password is not None):
+            self.guard.failed(peer, now)
+            log.warning("Endpoint: a wrong proof of the configuration password from %s", printable(peer, 60))
+            raise Refusal(403, "proof", "The proof does not match the configuration password of this "
+                          "controller.")
+        self.guard.succeeded(peer)
+
+    # ── The enrolment ──
+    def enrol(self, peer: str, e: Enrolment) -> Dict[str, Any]:
+        """Put this controller in a fleet: check who asks, write the settings, answer as info().
+        The caller calls on_enrolled() after the answer was sent."""
+        if not self._enrolling.acquire(blocking=False):
+            raise Refusal(409, "enrolling", "Another enrolment of this controller is under way. Try again "
+                          "in a moment.")
+        try:
+            return self._enrol(peer, e)
+        finally:
+            self._enrolling.release()
+
+    def _enrol(self, peer: str, e: Enrolment) -> Dict[str, Any]:
+        serial = read_serial(self._runner)
+        if serial is None:
+            raise Refusal(409, "no_serial", "This controller has no serial number.")
+        if serial != e.serial:
+            raise Refusal(409, "serial", "This controller is %s, not %s." % (serial, e.serial), field="serial")
+        state = self.enrolment_state()
+        if state == "closed":
+            raise Refusal(403, "closed", "This controller was set up without a configuration password. "
+                          "Flash its image again, or open enrolment on it as root: go-deploy open-enrolment")
+        if self._busy():
+            raise Refusal(409, "updating", "This controller is installing an update. Try again when it "
+                          "is done.")
+        if state == "open":
+            if e.proof is not None:
+                raise Refusal(409, "no_password", "This controller has no configuration password: send "
+                              "config_password, not a proof.", field="proof")
+            if e.config_password is None:
+                raise _invalid("config_password", "is missing: this controller has none yet")
+        else:
+            if e.config_password is not None:
+                raise Refusal(409, "has_password", "This controller has a configuration password already: "
+                              "an enrolment needs the proof of it.", field="config_password")
+            if e.proof is None:
+                raise _invalid("proof", "is missing: this controller has a configuration password")
+            self._prove(peer, read_config_password(CONFIG_PASSWORD_FILE)[1], e.proof)
+
+        files = enrolment_files(e)
+        before = [(path, _file_before(path)) for path, _mode, _data in files]
+        claimed = False
+        try:
+            if state == "open":
+                # First: whoever comes second finds a controller that asks for the proof.
+                write_file_new(CONFIG_PASSWORD_FILE, 0o600, (e.config_password or "").encode("ascii") + b"\n")
+                claimed = True
+            for path, mode, data in files:
+                write_file_atomic(path, mode, data)
+        except FileExistsError:
+            raise Refusal(409, "has_password", "This controller has a configuration password already: an "
+                          "enrolment needs the proof of it.", field="config_password")
+        except OSError as exc:
+            # As it was: what was written goes back, and a password set here is taken off again.
+            for path, old in before:
+                _put_back(path, old)
+            if claimed:
+                remove_file(CONFIG_PASSWORD_FILE)
+            log.error("Endpoint: the fleet settings could not be written: %s", exc)
+            raise Refusal(500, "write", "The fleet settings could not be written (%s). Nothing was changed."
+                          % (exc.strerror or type(exc).__name__))
+        for leftover in (APT_AUTH_LEFTOVER, ENROLMENT_OPEN_FILE):
+            try:
+                remove_file(leftover)
+            except OSError as exc:
+                log.warning("Endpoint: cannot remove %s: %s", leftover, exc)
+        log.info("Endpoint: enrolled in the fleet of %s (broker %s:%d, apt %s)%s", e.app_id, e.broker_host,
+                 e.broker_port, e.apt_url, "; the configuration password is set" if claimed else "")
+        return self.info()
+
+
+def _file_before(path: str) -> Optional[Tuple[int, bytes]]:
+    """(mode, contents) of a file an enrolment is about to replace; None when it is not there."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+            return None
+        with open(path, "rb") as f:
+            return stat.S_IMODE(st.st_mode), f.read()
+    except OSError:
+        return None
+
+
+def _put_back(path: str, old: Optional[Tuple[int, bytes]]) -> None:
+    try:
+        if old is None:
+            remove_file(path)
+        else:
+            write_file_atomic(path, old[0], old[1])
+    except OSError as exc:
+        log.error("Endpoint: cannot put %s back: %s", path, exc)
+
+
+# ══ The local endpoint: HTTP ══════════════════════════════════════════════════════════════════════
+
+HTTP_ROUTES = {"/info": "GET", "/application/start": "POST", "/application/stop": "POST",
+               "/fleet/nonce": "POST", "/fleet": "POST"}
+_LOCAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "::1/128", "fc00::/7", "fe80::/10"))
+
+
+def origin_allowed(origin: str) -> bool:
+    """A page of the Suite, or the Suite as a developer runs it on their own computer."""
+    return origin in HTTP_ORIGINS or bool(RE_ORIGIN_LOCAL.fullmatch(origin))
+
+
+def is_local_peer(address: str) -> bool:
+    """An address of a private network, this controller itself or a link-local one: the endpoint is
+    for who is on the same network, never for the internet (a SIM with a public address)."""
+    try:
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    ip = mapped or ip
+    return any(ip.version == net.version and ip in net for net in _LOCAL_NETWORKS)
+
+
+def host_is_address(host: Optional[str]) -> bool:
+    """Whether a Host header names an IP address (or localhost), with or without a port. A page
+    reaches a controller at its address only; a name here is a name of another site pointed at
+    this controller (DNS rebinding)."""
+    if not host or len(host) > 80:
+        return False
+    host = host.strip()
+    if host.startswith("["):
+        name, _bracket, rest = host[1:].partition("]")
+    else:
+        name, _colon, rest = host.partition(":")
+        rest = ":" + rest if _colon else ""
+    if rest and not re.fullmatch(r":[0-9]{1,5}", rest):
+        return False
+    return name == "localhost" or _is_ip_address(name)
+
+
+class EndpointHandler(http.server.BaseHTTPRequestHandler):
+    """One request. HTTP/1.0: one request per connection, then it is closed."""
+
+    server_version = "go-deploy"
+    sys_version = ""
+    timeout = HTTP_SOCKET_TIMEOUT
+    _after: Optional[Callable[[], Any]] = None
+    _watchdog: Optional[threading.Timer] = None
+    _body_read = False
+
+    def setup(self) -> None:
+        super().setup()
+        # No request takes longer than this, however slowly its bytes come.
+        self._watchdog = threading.Timer(HTTP_REQUEST_TIMEOUT, self._abort)
+        self._watchdog.daemon = True
+        self._watchdog.start()
+
+    def _abort(self) -> None:
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def finish(self) -> None:
+        try:
+            super().finish()  # the answer is flushed here
+        except OSError:
+            pass
+        finally:
+            if self._watchdog is not None:
+                self._watchdog.cancel()
+            after, self._after = self._after, None
+            if after is not None:
+                try:
+                    after()
+                except Exception:
+                    log.exception("Endpoint: after the answer")
+
+    def version_string(self) -> str:
+        return "go-deploy"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 (the base class's name)
+        pass  # never a line of the request in the journal as it came
+
+    def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
+        # What the base class refuses (a request line or headers that are not HTTP, another method).
+        self._send(code, Refusal(code, "http", "Not a request this endpoint takes.").body())
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._serve("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._serve("POST")
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._serve("OPTIONS")
+
+    def _origin(self) -> Optional[str]:
+        """The Origin of the request when it is one of the Suite's; else None."""
+        headers = getattr(self, "headers", None)
+        origins = headers.get_all("Origin") if headers is not None else None
+        if origins and len(origins) == 1 and origin_allowed(origins[0]):
+            return origins[0]
+        return None
+
+    def _send(self, status: int, body: Optional[Dict[str, Any]],
+              extra: Optional[Dict[str, str]] = None) -> None:
+        data = (json.dumps(body, separators=(",", ":")) + "\n").encode("utf-8") if body is not None else b""
+        try:
+            if getattr(self, "request_version", "HTTP/0.9") == "HTTP/0.9":
+                self.request_version = "HTTP/1.0"  # always a status line, also for what was no request
+            self.send_response(status)
+            if body is not None:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            origin = self._origin()
+            if origin is not None:  # only ever one of the Suite's own, never what was sent as it came
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            for name, value in (extra or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+            self.wfile.flush()
+            self._let_go()
+        except OSError:
+            pass  # the other side is gone
+
+    def _let_go(self) -> None:
+        """A refusal that came before the body was read: say that this side is done and let what
+        is still on its way run out (at most twice a body, for at most 2 s). Closing with bytes
+        unread resets the connection, and the page would then never see the refusal."""
+        headers = getattr(self, "headers", None)
+        if self._body_read or headers is None or not (headers.get("Content-Length") or headers.get("Transfer-Encoding")):
+            return
+        self.connection.shutdown(socket.SHUT_WR)
+        self.connection.settimeout(0.5)
+        left, until = 2 * HTTP_MAX_BODY, time.monotonic() + 2.0
+        while left > 0 and time.monotonic() < until:
+            chunk = self.connection.recv(min(left, 16384))
+            if not chunk:
+                break
+            left -= len(chunk)
+
+    def _serve(self, method: str) -> None:
+        peer = str(self.client_address[0])
+        path = self.path.split("?", 1)[0]
+        try:
+            status, body, extra = self._answer(method, path, peer)
+        except Refusal as refusal:
+            extra = {"Retry-After": str(refusal.retry_after)} if refusal.retry_after else {}
+            if refusal.status == 405:
+                extra["Allow"] = "%s, OPTIONS" % HTTP_ROUTES[path]
+            status, body = refusal.status, refusal.body()
+        except Exception:
+            log.exception("Endpoint: %s %s", method, printable(path, 40))
+            status, body, extra = 500, Refusal(500, "internal", "The request could not be handled.").body(), {}
+        if method == "POST" or status >= 400:
+            log.info("Endpoint: %s %s from %s: %d%s", method, printable(path, 40), printable(peer, 60), status,
+                     " (%s)" % body.get("error") if body and status >= 400 else "")
+        self._send(status, body, extra)
+
+    def _answer(self, method: str, path: str, peer: str) -> Tuple[int, Optional[Dict[str, Any]], Dict[str, str]]:
+        endpoint: Endpoint = self.server.endpoint  # type: ignore[attr-defined]
+        if not is_local_peer(peer):
+            raise Refusal(403, "network", "This controller is only set up from its own network.")
+        if not host_is_address(self.headers.get("Host")):
+            raise Refusal(403, "host", "Reach this controller at its IP address.")
+        if path not in HTTP_ROUTES:
+            raise Refusal(404, "not_found", "Not found.")
+        sent = self.headers.get_all("Origin") or []
+        origin = self._origin()
+        if sent and origin is None:
+            raise Refusal(403, "origin", "This page may not use the controller.")
+        if method == "OPTIONS":
+            if origin is None:
+                raise Refusal(403, "origin", "Only a page of the GOcontroll Suite asks this.")
+            return 204, None, {"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                               "Access-Control-Allow-Headers": "content-type",
+                               "Access-Control-Allow-Private-Network": "true",
+                               "Access-Control-Max-Age": "600"}
+        if method != HTTP_ROUTES[path]:
+            raise Refusal(405, "method", "%s is asked with %s." % (path, HTTP_ROUTES[path]))
+        if path == "/info":
+            return 200, endpoint.info(), {}
+        if path.startswith("/application/"):
+            return 200, endpoint.application(path.rsplit("/", 1)[1]), {}
+        # The fleet: only a page of the Suite (a request without an Origin is not one).
+        if origin is None:
+            raise Refusal(403, "origin", "Only a page of the GOcontroll Suite may put a controller in a fleet.")
+        if path == "/fleet/nonce":
+            return 200, endpoint.nonce(peer), {}
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            raise Refusal(415, "content_type", "The body must be JSON (Content-Type: application/json).")
+        info = endpoint.enrol(peer, parse_enrolment(self._body()))
+        self._after = endpoint.on_enrolled  # once the answer is out: start again with the new settings
+        return 200, info, {}
+
+    def _body(self) -> bytes:
+        """The body: its length said up front, at most HTTP_MAX_BODY, and all of it there in time."""
+        lengths = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0].strip()):
+            raise Refusal(411, "length", "The body needs one Content-Length.")
+        length = int(lengths[0])
+        if length > HTTP_MAX_BODY:
+            raise Refusal(413, "too_large", "The body is %d KiB at most." % (HTTP_MAX_BODY // 1024))
+        data = b""
+        try:
+            while len(data) < length:
+                chunk = self.rfile.read1(length - len(data))
+                if not chunk:
+                    raise Refusal(400, "body", "The body is shorter than its Content-Length.")
+                data += chunk
+        except OSError:  # a timeout, or the watchdog closed the connection
+            raise Refusal(408, "timeout", "The body did not come in time.")
+        self._body_read = True
+        return data
+
+
+class EndpointServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """The listener: a thread per connection, at most HTTP_MAX_CONNECTIONS at once (one more is
+    closed unanswered). Not http.server.HTTPServer: that asks the DNS for its own name when it binds."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+    block_on_close = False
+    request_queue_size = 16
+
+    def __init__(self, address: Tuple[str, int], endpoint: Endpoint) -> None:
+        self.endpoint = endpoint
+        self._slots = threading.BoundedSemaphore(HTTP_MAX_CONNECTIONS)
+        super().__init__(address, EndpointHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        log.warning("Endpoint: a request from %s ended in %s", printable(str(client_address[0]), 60),
+                    type(sys.exc_info()[1]).__name__)
+
+
+def serve_endpoint(endpoint: Endpoint, stop: threading.Event, host: str = HTTP_HOST, port: int = HTTP_PORT,
+                   retry: float = 15.0) -> None:
+    """Serve the endpoint until `stop`; a port that is taken is tried again, never a reason to stop
+    (the updates over MQTT go on without the endpoint)."""
+    while not stop.is_set():
+        try:
+            server = EndpointServer((host, port), endpoint)
+        except OSError as exc:
+            log.error("Endpoint: cannot listen on %s:%d (%s): trying again in %d s", host, port,
+                      exc.strerror or exc, retry)
+            stop.wait(retry)
+            continue
+        log.info("Endpoint: listening on %s:%d", host, port)
+        closer = threading.Thread(target=lambda: (stop.wait(), server.shutdown()), name="endpoint-stop", daemon=True)
+        closer.start()
+        try:
+            server.serve_forever(poll_interval=0.5)
+        except Exception:
+            log.exception("Endpoint: stopped by an unexpected error")
+            stop.wait(retry)
+        finally:
+            server.server_close()
+
+
 # ══ Main ══════════════════════════════════════════════════════════════════════════════════════════
 
-def main() -> int:
+class Supervisor:
+    """Runs the agent the config asks for, and again with the new config after an enrolment. Without
+    a config (a blank controller), with one that cannot be used, or without paho there is no agent:
+    go-deploy then only serves its endpoint."""
+
+    def __init__(self, config_path: Optional[str] = None) -> None:
+        self._config_path = config_path
+        self._lock = threading.Lock()
+        self._reload = threading.Event()
+        self._stop = threading.Event()
+        self.agent: Optional[BaseAgent] = None
+
+    def busy(self) -> bool:
+        agent = self.agent
+        return agent is not None and agent.busy()
+
+    def request_reload(self) -> None:
+        self._reload.set()
+        with self._lock:
+            if self.agent is not None:
+                self.agent.stop()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._lock:
+            if self.agent is not None:
+                self.agent.stop()
+
+    def make_agent(self) -> Optional[BaseAgent]:
+        path = self._config_path or CONFIG_PATH
+        if not os.path.lexists(path):
+            log.info("go-deploy v%s: no %s (a blank controller): the endpoint only, no broker", VERSION, path)
+            return None
+        try:
+            cfg = load_config(path)
+        except ConfigError as exc:
+            log.error("%s: no broker until the config is put right or the controller is enrolled", exc)
+            return None
+        if mqtt is None:
+            log.error("python3-paho-mqtt is not installed: no broker")
+            return None
+        return FleetAgent(cfg) if cfg.mode == "fleet" else LegacyAgent(cfg)
+
+    def run(self) -> int:
+        def _signal(sig, _frame) -> None:
+            log.info("Signaal %d ontvangen — afsluiten", sig)
+            self.stop()
+
+        while not self._stop.is_set():
+            signal.signal(signal.SIGTERM, _signal)
+            signal.signal(signal.SIGINT, _signal)
+            self._reload.clear()
+            agent = self.make_agent()
+            with self._lock:
+                self.agent = agent
+            if self._reload.is_set() or self._stop.is_set():
+                continue  # the settings changed while they were read
+            if agent is None:
+                while not (self._reload.is_set() or self._stop.is_set()):
+                    self._reload.wait(1.0)
+            else:
+                agent.run(signals=False)
+            with self._lock:
+                self.agent = None
+            if self._stop.is_set():
+                break
+            if self._reload.is_set():
+                log.info("The settings changed: starting again with them")
+            else:
+                self._stop.wait(RECONNECT_PAUSE)  # the agent ended by itself: not in a tight loop
+        return 0
+
+
+USAGE = """usage: go-deploy                    run the service (systemd does)
+       go-deploy open-enrolment     as root: let this controller, set up without a configuration
+                                    password, be enrolled once in the next 30 minutes
+       go-deploy close-enrolment    take that back
+       go-deploy --version"""
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if args == ["--version"]:
+        print(VERSION)
+        return 0
+    if args in (["open-enrolment"], ["close-enrolment"]):
+        try:
+            remove_file(ENROLMENT_OPEN_FILE)
+            if args == ["open-enrolment"]:
+                write_file_new(ENROLMENT_OPEN_FILE, 0o600, b"")
+                print("Enrolment is open on this controller for %d minutes, for one enrolment."
+                      % (ENROLMENT_OPEN_LIFETIME // 60))
+            else:
+                print("Enrolment is closed.")
+        except OSError as exc:
+            print("go-deploy: %s: %s" % (ENROLMENT_OPEN_FILE, exc.strerror or exc), file=sys.stderr)
+            return 1
+        return 0
+    if args:
+        print(USAGE, file=sys.stderr)
+        return 2
     try:
-        cfg = load_config(CONFIG_PATH)
-    except ConfigError as exc:
-        log.error("%s — not starting", exc)
-        return 1
-    if mqtt is None:
-        log.error("python3-paho-mqtt is not installed — not starting")
-        return 1
-    agent: BaseAgent = FleetAgent(cfg) if cfg.mode == "fleet" else LegacyAgent(cfg)
-    agent.run()
-    return 0
+        remove_file(APT_AUTH_LEFTOVER)  # the apt login of an enrolment of before 1.7.0: no longer used
+    except OSError as exc:
+        log.warning("Cannot remove %s: %s", APT_AUTH_LEFTOVER, exc)
+    supervisor = Supervisor()
+    endpoint = Endpoint(busy=supervisor.busy, on_enrolled=supervisor.request_reload)
+    stop = threading.Event()
+    threading.Thread(target=serve_endpoint, args=(endpoint, stop), name="endpoint", daemon=True).start()
+    try:
+        return supervisor.run()
+    finally:
+        stop.set()
 
 
 if __name__ == "__main__":

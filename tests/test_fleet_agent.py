@@ -27,8 +27,12 @@ def dpkg_status(version, status="install ok installed"):
 class FakeApt:
     """Stands in for gd.Apt; a successful install writes the version into the dpkg status file."""
 
-    def __init__(self, status_file, update=None, download=True, install=True):
+    def __init__(self, status_file, update=None, download=True, install=True, depends=False, others=None):
         self.status_file = status_file
+        self.depends_result = depends
+        self.others_result = others
+        self.download_output = "E: Failed to fetch https://x  Could not resolve 'x'"
+        self.on_download = None
         self.update_result = update
         self.download_result = download
         self.install_results = list(install) if isinstance(install, list) else [install]
@@ -38,9 +42,18 @@ class FakeApt:
         self.calls.append(("update",))
         return self.update_result
 
+    def depends(self, version):
+        return self.depends_result
+
+    def update_others(self):
+        self.calls.append(("update_others",))
+        return self.others_result
+
     def download(self, version, allow_downgrades, reinstall):
         self.calls.append(("download", version, allow_downgrades, reinstall))
-        return self.download_result
+        if self.on_download:
+            self.on_download()
+        return (True, "") if self.download_result else (False, self.download_output)
 
     def install(self, version, allow_downgrades=False, no_download=False, reinstall=False):
         self.calls.append(("install", version, allow_downgrades, no_download, reinstall))
@@ -51,7 +64,7 @@ class FakeApt:
             return False, "dpkg: error processing package gocontroll-application (--configure)"
         if ok:
             with open(self.status_file, "w", newline="\n") as f:
-                f.write(dpkg_status(version))
+                f.write(dpkg_status(gd.deb_version(version)))
             return True, "Setting up gocontroll-application (%s) ..." % version
         return False, "E: Version '%s' for 'gocontroll-application' was not found" % version
 
@@ -137,14 +150,14 @@ class ConnectionTests(FleetTestCase):
         self.agent._on_connect(self.client, None, {}, 0)
         self.assertEqual(self.client.published[0], (BASE + "/status/online", '{"online":true}', 1, True))
         self.assertEqual(self.client.subscribed, [[(BASE + "/cmd/update", 1), (BASE + "/cmd/ping", 1),
-                                                   (BASE + "/cmd/tunnel", 1)]])
+                                                   (BASE + "/cmd/cancel", 1), (BASE + "/cmd/tunnel", 1)]])
         self.assertTrue(self.agent._connected.is_set())
         self.drain()
         topic, payload, qos, retain = self.client.published[-1]
         self.assertEqual((topic, qos, retain), (BASE + "/status/update", 1, False))
         status = json.loads(payload)
         self.assertEqual((status["platform"], status["app_id"], status["version"], status["agent"], status["ip"]),
-                         ("linux", "GS-QNE46V94", "1.0.0", "1.6.0", "192.168.1.13"))
+                         ("linux", "GS-QNE46V94", "1.0.0", "1.7.0", "192.168.1.13"))
         self.assertIsNone(status["ota"])
         self.assertNotIn("req", status)
 
@@ -319,7 +332,7 @@ class PendingTests(FleetTestCase):
 
     def test_installs_from_the_cache_at_start(self):
         self.write_pending()
-        self.agent.install_pending(wait=0)
+        self.agent.install_pending(wait=0, grace=0)
         self.assertEqual(self.apt.calls, [("install", "1.2.3", False, True, False)])
         self.assertEqual(self.ota_states(), [("flashing", None), ("done", None)])
         self.assertEqual(self.saved_ota()["install"], "boot")
@@ -328,21 +341,21 @@ class PendingTests(FleetTestCase):
     def test_without_a_broker_after_the_wait(self):
         self.agent._connected.clear()
         self.write_pending()
-        self.agent.install_pending(wait=0)
+        self.agent.install_pending(wait=0, grace=0)
         self.assertEqual(self.apt.calls, [("install", "1.2.3", False, True, False)])
         self.assertEqual(self.saved_ota()["state"], "done")
 
     def test_downgrade_at_start_is_refused(self):
         self.set_installed("3.0.0")
         self.write_pending()
-        self.agent.install_pending(wait=0)
+        self.agent.install_pending(wait=0, grace=0)
         self.assertEqual(self.apt.calls, [])
         self.assertEqual(self.saved_ota()["reason"], "downgrade")
         self.assertFalse(os.path.exists(self.pending))
 
     def test_invalid_pending_file_is_removed(self):
         self.write_pending(version="1.2")
-        self.agent.install_pending(wait=0)
+        self.agent.install_pending(wait=0, grace=0)
         self.assertEqual(self.apt.calls, [])
         self.assertFalse(os.path.exists(self.pending))
 

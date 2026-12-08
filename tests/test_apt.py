@@ -22,7 +22,7 @@ class CommandLineTests(unittest.TestCase):
 
     def test_download_only(self):
         self.assertEqual(gd.apt_download_command(PKG, "1.2.3"), [
-            "apt-get", "-y", "-o", "DPkg::Lock::Timeout=120", "--download-only",
+            "apt-get", "-y", "-o", "DPkg::Lock::Timeout=120", "--no-install-recommends", "--download-only",
             "install", "gocontroll-application=1.2.3"])
         cmd = gd.apt_download_command(PKG, "1.2.3", allow_downgrades=True, reinstall=True)
         self.assertIn("--allow-downgrades", cmd)
@@ -35,7 +35,7 @@ class CommandLineTests(unittest.TestCase):
             "-o", "Dpkg::Options::=--force-confdef",
             "-o", "Dpkg::Options::=--force-confold",
             "-o", "DPkg::Lock::Timeout=120",
-            "--no-remove",
+            "--no-remove", "--no-install-recommends",
             "install", "gocontroll-application=1.2.3"])
         self.assertIn("--allow-downgrades", gd.apt_install_command(PKG, "1.0.0", allow_downgrades=True))
 
@@ -43,6 +43,15 @@ class CommandLineTests(unittest.TestCase):
         cmd = gd.apt_install_command(PKG, "1.2.3", no_download=True)
         self.assertIn("--no-download", cmd)
         self.assertNotIn("--allow-downgrades", cmd)
+
+    def test_a_release_candidate_is_asked_of_apt_as_its_debian_version(self):
+        self.assertEqual(gd.apt_download_command(PKG, "1.3.0-rc1")[-1], "gocontroll-application=1.3.0~rc1")
+        self.assertEqual(gd.apt_install_command(PKG, "1.3.0-rc12")[-1], "gocontroll-application=1.3.0~rc12")
+        self.assertEqual(gd.apt_show_command(PKG, "1.3.0-rc1"),
+                         ["apt-cache", "show", "--no-all-versions", "gocontroll-application=1.3.0~rc1"])
+
+    def test_update_of_every_source(self):
+        self.assertEqual(gd.apt_update_all_command(), ["apt-get", "update"])
 
     def test_environment(self):
         env = gd.apt_environment()
@@ -99,12 +108,38 @@ class AptRunnerTests(unittest.TestCase):
 
         apt = gd.Apt(PKG, LIST, runner=runner, sleep=lambda s: None)
         self.assertIsNone(apt.update())
-        self.assertTrue(apt.download("1.2.3", False, False))
+        self.assertEqual(apt.download("1.2.3", False, False), (True, ""))
+        self.assertIsNone(apt.update_others())
+        self.assertIs(apt.depends("1.2.3"), False)
         self.assertEqual(apt.install("1.2.3", no_download=True), (True, ""))
         for argv, env in calls:
             self.assertIsInstance(argv, list)
             self.assertTrue(all(isinstance(a, str) for a in argv))
             self.assertEqual(env["DEBIAN_FRONTEND"], "noninteractive")
+
+    def test_depends(self):
+        show = ("Package: gocontroll-application\nVersion: 1.2.3\nArchitecture: arm64\n"
+                "Depends: go-modules (>= 2.0.0), libmosquitto1\nDescription: x\n Depends: not this line\n")
+        self.assertTrue(gd.package_depends(show))
+        self.assertTrue(gd.package_depends("Package: x\nPre-Depends: dpkg (>= 1.17)\n"))
+        self.assertFalse(gd.package_depends("Package: x\nVersion: 1\nDescription: y\n Depends: z\n"))
+        self.assertFalse(gd.package_depends("Package: x\nDepends:\n"))
+        apt = gd.Apt(PKG, LIST, runner=lambda argv, timeout, env=None: (0, show), sleep=lambda s: None)
+        self.assertIs(apt.depends("1.2.3"), True)
+        # apt cannot say (the version is not in the lists): not "no"
+        apt = gd.Apt(PKG, LIST, runner=lambda argv, timeout, env=None: (100, "E: No packages found"),
+                     sleep=lambda s: None)
+        self.assertIsNone(apt.depends("1.2.3"))
+
+    def test_a_failing_refresh_of_the_other_sources_is_told_not_raised(self):
+        out = ("Hit:1 https://deploy.gocontroll.tech/GS-QNE46V94/apt fleet InRelease\n"
+               "Err:2 http://deb.debian.org/debian trixie InRelease\n  Could not resolve 'deb.debian.org'\n"
+               "W: Failed to fetch http://deb.debian.org/debian/dists/trixie/InRelease  Could not resolve 'deb.debian.org'\n")
+        apt = gd.Apt(PKG, LIST, runner=lambda argv, timeout, env=None: (0, out), sleep=lambda s: None)
+        with self.assertLogs("go-deploy", "WARNING"):
+            why = apt.update_others()
+        self.assertTrue(why.startswith("The other apt sources could not be refreshed: W: Failed to fetch"))
+        self.assertNotIn("\n", why)
 
     def test_lock_is_retried(self):
         results = [(100, "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 1"),

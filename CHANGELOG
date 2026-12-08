@@ -1,0 +1,20 @@
+v1.7.0
+go-deploy takes the enrolment in a fleet itself, on a local endpoint of its own (TCP 8002); go-upload-server no longer does
+GET /info, POST /application/start and /stop: as go-upload-server 1.3.0; server.name is go-deploy, api 3, server.enrolment (v, blocks), fleet.mode, fleet.hasPassword, fleet.enrolment
+POST /fleet: the body has "v": 1; a field go-deploy does not know is refused (400), never ignored; errors are JSON {error, message[, field, retry_after]}
+Owner proof as on the S1: the first enrolment of a blank controller sets a configuration password (config_password); every later one needs POST /fleet/nonce and proof = HMAC-SHA256(password, nonce)
+A controller with a config but no configuration password (Moduline dashboard, enrolled before 1.7.0) is closed until root runs: go-deploy open-enrolment
+Runs without a config (a blank controller: the endpoint only); the unit has no ConditionPathExists any more
+No apt login: none is written, and /etc/apt/auth.conf.d/gocontroll-fleet.conf of an earlier enrolment is removed
+cmd/cancel {req[, version]}: drops the update that waits for the next start; ota.state cancelled; a pending install waits 10 s after connecting for it
+Status: new field pending (the version that waits, or null)
+Release candidates: version x.y.z-rcN in cmd/update, cmd/cancel and the status; the Debian package is x.y.z~rcN, translated only at apt and dpkg; 1.3.0-rc1 < 1.3.0
+A release with Depends: the other apt sources are refreshed first (best effort); new reason dependency, with detail
+apt-get install with --no-install-recommends
+
+v1.6.0
+A failed install tells the fleet why: ota.detail
+
+v1.5.0
+Fleet mode for the GOcontroll Suite (TLS MQTT, the application as a Debian package from the project's signed apt repository)
+Hardening of both modes

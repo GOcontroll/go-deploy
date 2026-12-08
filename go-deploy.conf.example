@@ -1,8 +1,9 @@
 # /etc/go-deploy/go-deploy.conf (owner root, mode 0600: go-deploy makes it 0600 itself).
 #
 # Legacy mode (the Moduline dashboard): this file without an [apt] section.
-# Fleet mode (a GOcontroll Suite project): go-upload-server writes this file, with an [apt]
-# section, when the Suite adds the controller to its fleet (POST /fleet). See README.md.
+# Fleet mode (a GOcontroll Suite project): go-deploy writes this file itself, with an [apt]
+# section, when the Suite adds the controller to its fleet (POST /fleet on its local endpoint,
+# TCP 8002). Without this file go-deploy serves only that endpoint. See README.md.
 
 [mqtt]
 broker = 136.144.208.208

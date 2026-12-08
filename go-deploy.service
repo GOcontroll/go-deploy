@@ -2,11 +2,10 @@
 Description=GOcontroll remote update agent
 After=network.target time-sync.target
 Wants=time-sync.target
-# Zonder config stopt go-deploy direct met exit 1, en Restart=always zou hem
-# dan op een nooit geprovisionde controller eindeloos elke 10 s herstarten.
-# Het install_script en go-upload-server (POST /fleet) schrijven eerst de config
-# en doen daarna systemctl restart; dat toetst deze conditie opnieuw.
-ConditionPathExists=/etc/go-deploy/go-deploy.conf
+# No ConditionPathExists on /etc/go-deploy/go-deploy.conf any more (1.7.0): on a blank
+# controller go-deploy runs without a config and serves only its local endpoint (TCP 8002),
+# where the GOcontroll Suite enrols the controller in a fleet. It no longer exits without a
+# config, so Restart=always does not loop there.
 
 [Service]
 Type=simple
@@ -28,6 +27,11 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 LockPersonality=yes
 RestrictRealtime=yes
+# Reviewed for 1.7.0 (the endpoint on TCP 8002, writing /etc/go-deploy and /etc/apt, systemctl
+# start/stop go-simulink): none of that needed an option loosened. Deliberately not set, because
+# the install script of a release runs under this unit and would break in ways nobody could
+# see: NoNewPrivileges, RestrictSUIDSGID, RestrictAddressFamilies, ProtectSystem, ProtectHome,
+# IPAddressAllow (the endpoint checks the peer address itself: private and link-local only).
 
 [Install]
 WantedBy=multi-user.target

@@ -263,15 +263,38 @@ class OtaAndStatusTests(TempDirTest):
     def test_status_shape(self):
         status = self.build()
         self.assertEqual(list(status), ["platform", "app_id", "version", "local", "agent", "controller",
-                                        "hardware", "os", "ip", "modules", "ota"])
+                                        "hardware", "os", "ip", "modules", "ota", "pending"])
         self.assertEqual(status, {
             "platform": "linux", "app_id": "GS-QNE46V94", "version": "1.2.3", "local": False,
-            "agent": "1.6.0", "controller": "Moduline L4", "hardware": "Moduline IV V3.06",
+            "agent": "1.7.0", "controller": "Moduline L4", "hardware": "Moduline IV V3.06",
             "os": "bookworm", "ip": "192.168.1.13",
             "modules": [{"slot": 1, "article": "20200206", "sw": "2.2.0"}],
             "ota": {"target": "application", "state": "done", "version": "1.2.3",
-                    "req": "m-0123456789abcdef", "install": "now", "reason": None}})
+                    "req": "m-0123456789abcdef", "install": "now", "reason": None},
+            "pending": None})
         json.dumps(status)
+
+    def test_a_release_candidate_is_named_as_the_suite_names_it(self):
+        path = os.path.join(self.dir, "status-rc")
+        with open(path, "w", newline="\n") as f:
+            f.write("Package: gocontroll-application\nStatus: install ok installed\nVersion: 1.3.0~rc1\n")
+        self.assertEqual(gd.dpkg_installed_version(PKG, path), "1.3.0-rc1")
+
+    def test_pending_names_what_waits(self):
+        pending = os.path.join(self.dir, "pending.json")
+        gd.write_json_atomic(pending, {"version": "1.3.0-rc2", "req": "a-1"})
+        status = gd.build_status(
+            "GS-QNE46V94", PKG, dpkg_status=os.path.join(self.dir, "nothing"),
+            share_dir=os.path.join(self.dir, "share"), modules_file=os.path.join(self.dir, "modules.json"),
+            os_release=os.path.join(self.dir, "os-release"), devicetree=os.path.join(self.dir, "dt"),
+            ota_file=os.path.join(self.dir, "ota.json"), pending_file=pending, ip_reader=lambda: None)
+        self.assertEqual(status["pending"], "1.3.0-rc2")
+        gd.write_json_atomic(pending, {"version": "nonsense", "req": "a-1"})
+        self.assertIsNone(gd.build_status(
+            "GS-QNE46V94", PKG, dpkg_status=os.path.join(self.dir, "nothing"),
+            share_dir=os.path.join(self.dir, "share"), modules_file=os.path.join(self.dir, "modules.json"),
+            os_release=os.path.join(self.dir, "os-release"), devicetree=os.path.join(self.dir, "dt"),
+            ota_file=os.path.join(self.dir, "ota.json"), pending_file=pending, ip_reader=lambda: None)["pending"])
 
     def test_before_the_first_update(self):
         status = self.build(ota=False, installed=False)

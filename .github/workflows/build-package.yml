@@ -79,7 +79,8 @@ jobs:
            MQTT-driven update agent for GOcontroll Moduline Linux controllers.
            Legacy mode: the Moduline dashboard's tarball (https, SHA-256
            required). Fleet mode: the application of a GOcontroll Suite
-           project from its signed apt repository, over TLS MQTT.
+           project from its signed apt repository, over TLS MQTT. A local
+           endpoint (TCP 8002) lets the Suite enrol the controller in a fleet.
           CONTROL
 
           # --- DEBIAN/conffiles ---------------------------------------------------
@@ -93,29 +94,28 @@ jobs:
           set -e
           case "$1" in
               configure)
-                  # The config holds the broker password: root only.
-                  if [ -f /etc/go-deploy/go-deploy.conf ]; then
-                      chmod 600 /etc/go-deploy/go-deploy.conf || true
-                  fi
+                  # The config holds the broker password, config-password the
+                  # configuration password of the owner: root only.
+                  for f in /etc/go-deploy/go-deploy.conf /etc/go-deploy/config-password; do
+                      if [ -f "$f" ]; then
+                          chown root:root "$f" || true
+                          chmod 600 "$f" || true
+                      fi
+                  done
                   systemctl daemon-reload
-                  # Alleen bij een eerste installatie ($2, de vorige
-                  # geconfigureerde versie, is leeg) aanzetten en starten. Bij
-                  # een update houdt de service zijn toestand: uit blijft uit,
-                  # en alleen een draaiende service wordt herstart.
+                  # Only a first installation ($2, the version configured
+                  # before, is empty) enables the service. On an update it
+                  # keeps its state: off stays off.
                   if [ -z "$2" ]; then
                       systemctl enable go-deploy.service
                   fi
-                  if [ -f /etc/go-deploy/go-deploy.conf ]; then
-                      if [ -z "$2" ]; then
-                          systemctl restart go-deploy.service || true
-                      else
-                          systemctl try-restart go-deploy.service || true
-                      fi
-                  else
-                      # Een versie van vóór ConditionPathExists kan nog in de
-                      # herstartlus zitten; een auto-restart toetst de
-                      # conditie niet opnieuw, dus de lus stopt pas hier.
-                      systemctl stop go-deploy.service || true
+                  # Since 1.7.0 go-deploy also runs without a config (a blank
+                  # controller: only its local endpoint), so it is started
+                  # either way. On an update an enabled service is started too:
+                  # before 1.7.0 the unit was skipped without a config
+                  # (ConditionPathExists), and try-restart would leave it so.
+                  if [ -z "$2" ] || systemctl is-enabled --quiet go-deploy.service 2>/dev/null; then
+                      systemctl restart go-deploy.service || true
                   fi
                   ;;
           esac
